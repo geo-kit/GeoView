@@ -19,9 +19,11 @@ EN = {
             "🔧 Starting the JutulDarcy run — the first one may take a few minutes…",
         "load_model_in_geoview": "📂 Loading the model in GeoView…",
         "prepare_optimization_in_geoview": "📝 Filling in the optimization form…",
-        # GeoAgentPro computes in its own process instead of pressing GeoView's button.
+        # The pro agent computes in its own process instead of pressing GeoView's button.
         "simulate_reservoir_for_geoview":
             "🔧 Starting the JutulDarcy run — the first one may take a few minutes…",
+        "run_forecast":
+            "🔧 Starting the JutulDarcy forecast — the first one may take a few minutes…",
     },
     # arg key -> (plain-language headline, field label, render as a code block)
     "approval_args": {
@@ -29,6 +31,7 @@ EN = {
         "Code": ("GeoAgent wants to run Julia code", "Code", True),
         "Filepath": ("GeoAgent wants to overwrite a file", "File", False),
         "Query": ("GeoAgent is refining a search query", "Query", False),
+        "Plan": ("GeoAgent proposes a plan", "Plan", True),
     },
 
     # ── Panel chrome ──
@@ -65,16 +68,6 @@ EN = {
     "results_absent": "Simulation results: the model has not been simulated yet",
     "user_message": "User message: {text}",
 
-    # ── Pro preamble (GeoAgentPro reads data_file/output_dir out of this text) ──
-    "pro_header": "[GeoView context] ",
-    "pro_model": "Loaded model: {path}. ",
-    "pro_no_model": "No model is loaded. ",
-    "pro_instructions": (
-        "Results directory: {directory}. To compute/simulate the loaded model, call "
-        "the tool simulate_reservoir_for_geoview(data_file, output_dir), where "
-        "data_file is the model path above and output_dir is this results directory. "
-        "Do not ask for confirmations."
-    ),
 
     # ── System lines ──
     "no_sdk": (
@@ -101,6 +94,78 @@ EN = {
     ),
     "result_failed": "Simulation failed.",
     "result_unknown": "⚠ Unknown result type: {type}",
+    # ── Modes, stop, reconnect ──
+    "mode_label": "Mode",
+    "stop": "Stop",
+    "new_dialogue": "New conversation · {mode}",
+    "stop_pending": "Julia is still finishing; press Stop again.",
+    "stop_failed": "Could not confirm the stop: {error}",
+    "stopped": "⏹ Stopped. The next message starts a new conversation.",
+    "reconnected_check": "Connection restored. Check the result before repeating the request.",
+    "server_restarted": "The server restarted. The next message starts a new conversation.",
+    "reconnected_approval": "⏸ Connection restored. Your confirmation is required.",
+    "reconnected_status": "Connection restored. Request status: {status}.",
+    "approval_other_thread": "This confirmation belongs to another conversation.",
+    "workflow_started": "Starting the «{title}» workflow…",
+    "states_other_model": "⚠ The run belongs to another model and was not applied.",
+    "states_invalid": "⚠ The run failed validation and was not applied.",
+    "pointer_invalid": "⚠ The agent published a result in the wrong format.",
+
+    # ── Optimization approval card ──
+    "opt_headline": "Confirm the optimization setup",
+    "opt_model_changed": "The model changed. Ask for a new optimization preview.",
+    "opt_confirmed": "✓ Optimization setup confirmed.",
+    "opt_labels": {
+        "model_name": "Model",
+        "objective": "Objective",
+        "method": "Method",
+        "baseline": "Baseline",
+        "well": "Well",
+        "horizon_months": "Horizon, months",
+        "lower_bhp_bar": "Lower BHP bound, bar",
+        "upper_bhp_bar": "Upper BHP bound, bar",
+        "forecast_evaluations": "Forecast limit",
+        "bounds_bar": "BHP bounds by well, bar",
+        "injection_rate_bounds_sm3_per_day": "Injection rate bounds, sm3/day",
+        "production_oil_rate_bounds_sm3_per_day": "Oil rate bounds, sm3/day",
+        "group_injection_limit": "Group injection limit, sm3/day",
+        "objective_wells": "Wells whose production counts",
+        "economics": "Economics",
+        "max_iterations": "Iteration limit",
+    },
+    "opt_values": {
+        "field_cumulative_oil": "Cumulative oil of the model",
+        "group_cumulative_oil": "Cumulative oil of a well group",
+        "well_cumulative_oil": "Cumulative oil of the selected well",
+        "bhp_grid": "Comparison of three BHP values",
+        "bhp_refine": "BHP comparison refined near the best case",
+        "bhp_adjoint": "Gradient search of monthly controls (adjoint + L-BFGS)",
+        "discounted_npv": "Discounted NPV",
+        "continue_final_scheduled_controls": "Continue the current controls",
+    },
+    "npv_labels": {
+        "currency": "Currency",
+        "oil_price": "Oil price per sm3",
+        "gas_price": "Gas price per sm3",
+        "produced_water_cost": "Produced water handling cost per sm3",
+        "water_injection_cost": "Water injection cost per sm3",
+        "gas_injection_cost": "Gas injection cost per sm3",
+        "discount_rate_percent": "Discount rate, % per year",
+    },
+
+    # ── Team progress lines ──
+    "stage_notices": {
+        "attempt": "🛠 Coder attempt {detail}",
+        "grounding": "⚠ Unknown API {detail}",
+        "scout_start": "🔎 Scout: looking up {detail}",
+        "scout_done": "🔎 Scout: {detail}",
+        "verify": "{detail}",
+        "plan": "🧭 Plan: {detail}",
+        "step": "🧩 Step {detail}",
+        "cancelled": "⏹ Cancelled: {detail}",
+        "ceiling": "📉 Context trimmed: {detail}",
+        "recipe": "📜 Running recipe {detail}",
+    },
 }
 
 RU = {
@@ -111,12 +176,15 @@ RU = {
         "prepare_optimization_in_geoview": "📝 Заполняю форму оптимизации…",
         "simulate_reservoir_for_geoview":
             "🔧 Запускаю расчёт JutulDarcy — первый прогон может занять несколько минут…",
+        "run_forecast":
+            "🔧 Запускаю прогноз JutulDarcy — первый прогон может занять несколько минут…",
     },
     "approval_args": {
         "Command": ("GeoAgent хочет выполнить команду в терминале", "Команда", True),
         "Code": ("GeoAgent хочет выполнить Julia-код", "Код", True),
         "Filepath": ("GeoAgent хочет перезаписать файл", "Файл", False),
         "Query": ("GeoAgent уточняет поисковый запрос", "Запрос", False),
+        "Plan": ("GeoAgent предлагает план", "План", True),
     },
 
     # ── Panel chrome ──
@@ -152,16 +220,6 @@ RU = {
     "results_absent": "Результаты расчёта: модель ещё не считалась",
     "user_message": "Сообщение пользователя: {text}",
 
-    # ── Pro preamble (kept verbatim: it is the pre-split text Pro expects) ──
-    "pro_header": "[Контекст GeoView] ",
-    "pro_model": "Загруженная модель: {path}. ",
-    "pro_no_model": "Модель не загружена. ",
-    "pro_instructions": (
-        "Каталог результатов: {directory}. "
-        "Чтобы посчитать/симулировать загруженную модель, вызывай инструмент "
-        "simulate_reservoir_for_geoview(data_file, output_dir), где data_file — путь "
-        "модели выше, output_dir — этот каталог результатов. Не проси подтверждений."
-    ),
 
     # ── System lines ──
     "no_sdk": (
@@ -188,6 +246,78 @@ RU = {
     ),
     "result_failed": "Ошибка расчёта.",
     "result_unknown": "⚠ Неизвестный тип результата: {type}",
+    # ── Modes, stop, reconnect ──
+    "mode_label": "Режим",
+    "stop": "Остановить",
+    "new_dialogue": "Новый диалог · {mode}",
+    "stop_pending": "Julia ещё завершает работу; повторите остановку.",
+    "stop_failed": "Не удалось подтвердить остановку: {error}",
+    "stopped": "⏹ Работа остановлена. Следующее сообщение начнёт новый диалог.",
+    "reconnected_check": "Связь восстановлена. Проверьте результат перед повтором запроса.",
+    "server_restarted": "Сервер перезапущен. Следующее сообщение начнёт новый диалог.",
+    "reconnected_approval": "⏸ Связь восстановлена. Требуется ваше подтверждение.",
+    "reconnected_status": "Связь восстановлена. Статус запроса: {status}.",
+    "approval_other_thread": "Подтверждение относится к другому диалогу.",
+    "workflow_started": "Запускаю сценарий «{title}»…",
+    "states_other_model": "⚠ Расчёт относится к другой модели и не был применён.",
+    "states_invalid": "⚠ Результат расчёта не прошёл проверку и не был применён.",
+    "pointer_invalid": "⚠ Опубликованный результат агента имеет неверный формат.",
+
+    # ── Optimization approval card ──
+    "opt_headline": "Подтвердите постановку оптимизации",
+    "opt_model_changed": "Модель сменилась. Запросите новый предпросмотр оптимизации.",
+    "opt_confirmed": "✓ Отправлено подтверждение постановки.",
+    "opt_labels": {
+        "model_name": "Модель",
+        "objective": "Цель",
+        "method": "Метод",
+        "baseline": "Базовый сценарий",
+        "well": "Скважина",
+        "horizon_months": "Горизонт, мес.",
+        "lower_bhp_bar": "Нижняя граница давления, бар",
+        "upper_bhp_bar": "Верхняя граница давления, бар",
+        "forecast_evaluations": "Лимит прогнозов",
+        "bounds_bar": "Границы давления по скважинам, бар",
+        "injection_rate_bounds_sm3_per_day": "Границы расхода закачки, ст. м³/сут",
+        "production_oil_rate_bounds_sm3_per_day": "Границы дебита нефти, ст. м³/сут",
+        "group_injection_limit": "Общий лимит закачки по группе, ст. м³/сут",
+        "objective_wells": "Скважины, чья добыча учитывается",
+        "economics": "Экономические параметры",
+        "max_iterations": "Лимит итераций",
+    },
+    "opt_values": {
+        "field_cumulative_oil": "Накопленная добыча нефти по модели",
+        "group_cumulative_oil": "Накопленная добыча нефти по группе скважин",
+        "well_cumulative_oil": "Накопленная добыча нефти по выбранной скважине",
+        "bhp_grid": "Сравнение трёх забойных давлений",
+        "bhp_refine": "Сравнение давлений с уточнением около лучшего варианта",
+        "bhp_adjoint": "Градиентный поиск помесячных режимов (adjoint + L-BFGS)",
+        "discounted_npv": "Дисконтированный NPV",
+        "continue_final_scheduled_controls": "Продолжение текущих режимов",
+    },
+    "npv_labels": {
+        "currency": "Валюта",
+        "oil_price": "Цена нефти за ст. м³",
+        "gas_price": "Цена газа за ст. м³",
+        "produced_water_cost": "Стоимость обработки добытой воды за ст. м³",
+        "water_injection_cost": "Стоимость закачки воды за ст. м³",
+        "gas_injection_cost": "Стоимость закачки газа за ст. м³",
+        "discount_rate_percent": "Ставка дисконтирования, % в год",
+    },
+
+    # ── Team progress lines ──
+    "stage_notices": {
+        "attempt": "🛠 Попытка кодера {detail}",
+        "grounding": "⚠ Неизвестный API {detail}",
+        "scout_start": "🔎 Скаут: ищу {detail}",
+        "scout_done": "🔎 Скаут: {detail}",
+        "verify": "{detail}",
+        "plan": "🧭 План: {detail}",
+        "step": "🧩 Шаг {detail}",
+        "cancelled": "⏹ Отменено: {detail}",
+        "ceiling": "📉 Контекст сокращён: {detail}",
+        "recipe": "📜 Запускаю рецепт {detail}",
+    },
 }
 
 # Bound once at import: the language is a launch flag, not a runtime setting.
