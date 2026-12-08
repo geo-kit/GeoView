@@ -23,7 +23,7 @@ server.cli.add_argument(
 )
 server.cli.add_argument(
     "--agent-provider",
-    choices=("lmstudio", "ollama", "openai"),
+    choices=("lmstudio", "ollama", "gemini", "openai"),
     help="model provider for GeoAgent (prompted when omitted interactively)",
 )
 server.cli.add_argument(
@@ -57,7 +57,7 @@ AGENT_RESULT_DIR = Path(__file__).resolve().parents[2] / ".agent_runtime"
 # Which agent GeoView talks to. One switch, because the two differ in both the
 # checkout to launch and the preamble they expect:
 #   public (default) — GeoAgent, which computes nothing and drives GeoView instead
-#   pro              — GeoAgentPro, which runs JutulDarcy in its own environment
+#   pro              — an agent that runs JutulDarcy in its own environment
 # GEOVIEW_AGENT_DIR overrides the directory alone, for a checkout named differently.
 AGENT_PROFILE = os.environ.get("GEOVIEW_AGENT_PROFILE", "public").strip().lower()
 AGENT_DIR_NAME = os.environ.get("GEOVIEW_AGENT_DIR", "").strip() or (
