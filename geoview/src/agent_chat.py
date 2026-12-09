@@ -508,16 +508,19 @@ def _public_preamble():
 def _graph_input(text):
     if AGENT_PROFILE == "pro" and state.chat_approach != "workflow":
         summary = _model_summary()
+        simulation_result_dir = str(getattr(state, "simulationResultDir", None) or "")
         return {
             "messages": [{"role": "user", "content": (
                 f"[GeoView context]\nLoaded model: {state.loadedModelPath or '(none)'}\n"
-                f"Results directory: {state.agent_result_dir}\n{summary}\n"
+                f"Agent exchange directory: {state.agent_result_dir}\n"
+                f"Saved simulation results: {simulation_result_dir or '(none)'}\n{summary}\n"
                 f"Answer language: {'Russian' if CHAT_LANG == 'ru' else 'English'}.\n\n"
                 f"User message: {text}"
             )}],
             "app_context": {
                 "loaded_model_path": state.loadedModelPath or "",
                 "results_dir": state.agent_result_dir,
+                "simulation_result_dir": simulation_result_dir,
                 "language": CHAT_LANG,
                 "user_text": text,
                 "model_summary": summary[:600],
