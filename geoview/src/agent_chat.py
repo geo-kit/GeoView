@@ -101,7 +101,6 @@ state.pending_approval = None
 _thread_id = None
 
 APPROACHES = {
-    "workflow": ("Workflow", "GeoAgentWorkflows"),
     "solo": ("Solo", "GeoAgentSolo"),
     "v": ("Team · V", "GeoAgentTeamV"),
     "vs": ("Team · VS", "GeoAgentTeamVS"),
