@@ -56,7 +56,7 @@ AGENT_RESULT_DIR = Path(__file__).resolve().parents[2] / ".agent_runtime"
 
 # Which agent GeoView talks to. One switch, because the two differ in both the
 # checkout to launch and the preamble they expect:
-#   public (default) — GeoAgent, which computes nothing and drives GeoView instead
+#   public (default) — GeoAgent, with isolated GeoView actions and workflows
 #   pro              — an agent that runs JutulDarcy in its own environment
 # GEOVIEW_AGENT_DIR overrides the directory alone, for a checkout named differently.
 AGENT_PROFILE = os.environ.get("GEOVIEW_AGENT_PROFILE", "public").strip().lower()
