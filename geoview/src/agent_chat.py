@@ -495,16 +495,6 @@ def _last_well_controls(wells, field_units=False):
     return [controls[well] for well in sorted(controls)]
 
 
-def _public_preamble():
-    """State of the app, as facts.
-
-    No instructions on which tool to call — the public agent's own prompt covers
-    that — and nothing telling it to skip questions: it is supposed to ask for the
-    optimization parameters it cannot know.
-    """
-    return TEXT["context_header"] + "\n" + _model_summary()
-
-
 def _graph_input(text):
     if AGENT_PROFILE == "pro" and state.chat_approach != "workflow":
         summary = _model_summary()
@@ -524,10 +514,6 @@ def _graph_input(text):
                 "recent_models": list(state.recentFiles or [])[-5:],
             },
         }
-    if AGENT_PROFILE != "pro":
-        text = _public_preamble() + "\n\n" + TEXT["user_message"].format(text=text)
-        return {"messages": [{"role": "user", "content": text}]}
-
     trusted_inputs = {}
     if state.loadedModelPath:
         trusted_inputs["deck_path"] = state.loadedModelPath
@@ -1039,7 +1025,7 @@ def apply_result(result):
 
     Returns a callable to invoke once the state lock is released, or None.
     """
-    if AGENT_PROFILE == "pro" and (
+    if (
         not _thread_id or result.get("thread_id") != _thread_id or state.chat_stopping
     ):
         return None

@@ -117,7 +117,15 @@ GeoView reads this file at startup and passes the value to the agent process onl
 
 The chat button appears on the Home tab. Ask about the model currently open (grid, wells,
 phases, whether results exist), or ask the agent to find and open a model, run the simulation,
-or fill in the optimization form.
+or fill in the optimization form. The public agent also supports controlled forecast and
+optimization workflows for a loaded ECLIPSE `.DATA` model. Review the forecast draft or
+optimization approval card before calculation. Forecasts appear in GeoView; optimization
+recommendations are reported in chat without modifying source controls.
+
+Update GeoAgent and GeoView together. Workflow calculations require Julia and the agent's
+`jutuldarcy` dependencies; optimization also uses GeoCode's prepared Julia project.
+The public profile uses one graph, `GeoAgent`, with isolated basic actions, forecast and
+optimization. No additional mode selector is needed.
 
 **5. Package installs only — point GeoView at the checkout.** A packaged GeoView lives in
 `site-packages` and has no sibling directory to look in, so give it the absolute path once:
