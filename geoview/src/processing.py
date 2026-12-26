@@ -11,9 +11,9 @@ from vtkmodules.vtkRenderingCore import (
 from .config import state, renderer, FIELD, dataset_names, actor_names
 from .common import set_active_scalars
 
-def process_grid(field):
+def process_grid(field, *, reuse_grid=False):
     "Prepare field grid data for visualization."
-    vtk_grid = field.grid.vtk_grid
+    vtk_grid = FIELD["grid"] if reuse_grid else field.grid.vtk_grid
 
     dimens = field.grid.dimens.values.ravel()
     ind_i, ind_j, ind_k = np.unravel_index(field.grid.actnum_ids, dimens)
@@ -94,6 +94,7 @@ def compute_initial_content(field):
 def compute_total_rates(field):
     "Compute total production rates."
     if 'RESULTS' not in field.wells:
+        state.total_oil_production = state.total_wat_production = state.total_gas_production = 0
         return
 
     results = field.wells.RESULTS
@@ -112,6 +113,8 @@ def get_simulation_dates(field):
     state.lastDate = FIELD['dates'][-1].strftime('%Y-%m-%d')
 
     state.max_timestep = len(FIELD['dates']) - 1
+    state.activeStep = 0
+    state.stateDate = state.startDate
 
 def prepare_slices():
     "Get slice data and slice ranges."
@@ -163,7 +166,8 @@ def get_well_blocks(field):
     mask = np.full(field.grid.dimens.values.ravel(), 0)
     field.wells.get_blocks()
     for well in field.wells:
-        mask[*well.blocks.T] = 1
+        if well.blocks.size:
+            mask[*well.blocks.T] = 1
     return mask
 
 def add_wells(field):

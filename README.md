@@ -92,7 +92,7 @@ your-workspace/
 └── GeoAgent/
 ```
 
-	git clone https://github.com/geo-kit/GeoAgent.git
+	git clone --branch feature/workflow-only https://github.com/geo-kit/GeoAgent.git
 
 If you installed GeoView as a package, put it wherever you like and see step 5.
 
@@ -102,22 +102,23 @@ If you installed GeoView as a package, put it wherever you like and see step 5.
 
 This creates the `.venv` that GeoView launches the agent from.
 
-**3. Add your API key.** Copy `.env.example` to `.env` and fill in the key for the provider you
-use, one per line:
-
-```
-OPENAI_API_KEY=sk-...
-```
-
-GeoView reads this file at startup and passes the value to the agent process only.
+**3. Configure your language model.** For LM Studio or Ollama, start a local server with a model
+that supports JSON Schema structured output and tool calls. For OpenAI, set `OPENAI_API_KEY`
+in the environment or in `GeoAgent/.env`. Keep credentials out of Git.
 
 **4. Start GeoView with `--agent`:**
 
-	geoview --agent --agent-provider openai --agent-model gpt-5-mini
+	geoview --agent
 
-The chat button appears on the Home tab. Ask about the model currently open (grid, wells,
-phases, whether results exist), or ask the agent to find and open a model, run the simulation,
-or fill in the optimization form.
+GeoView asks for the provider and model if they have not been configured. To reuse the same
+settings, put `GEOVIEW_AGENT_PROVIDER` and `GEOVIEW_AGENT_MODEL` in the agent's `.env`.
+Startup flags take priority over environment variables, followed by `GeoView/.env`
+for source installations and `GeoAgent/.env`.
+
+Load a reservoir model and ask about its grid or wells. Ask the agent to run the original
+schedule or click Simulate. To compare schedules, open Artifacts, create a scenario and
+edit its copy of the inputs. Inspect results in 3D and open `wells.csv` for well data
+when available. GeoAgent also supports forecasts and optimization with parameter approval.
 
 **5. Package installs only — point GeoView at the checkout.** A packaged GeoView lives in
 `site-packages` and has no sibling directory to look in, so give it the absolute path once:
@@ -135,8 +136,7 @@ geoview --agent --agent-provider openai --agent-model gpt-5-mini
 If GeoView exits with `GeoAgent langgraph executable was not found: ...`, step 2 has not been
 run in that directory, or `GEOVIEW_AGENT_DIR` points somewhere else.
 
-You do **not** need to set `GEOVIEW_RESULT_DIR`. GeoView passes it to the agent itself; it
-matters only when you run the agent standalone, which GeoAgent's README covers.
+GeoView stores chat history, scenarios and results in `.agent_runtime`. Set `GEOVIEW_RESULT_DIR` to use a different writable directory.
 
 ## Start parameters
 
@@ -150,25 +150,23 @@ You can add a few optional parameters to the application start command:
 
 ## Choosing the chat model
 
-When started with the --agent flag, GeoView prompts for an LLM provider and model. The
-available options are LM Studio, Ollama, and OpenAI.
+When started with `--agent`, GeoView prompts for any missing LLM settings. The supported
+providers are LM Studio, Ollama, and OpenAI.
 
-For a non-interactive launch, provide both values explicitly:
+To use an already installed Ollama model, pass its name from `ollama list`:
 
-```powershell
-python -m geoview.app --agent `
-    --agent-provider ollama `
-    --agent-model qwen2.5:7b
+```console
+python -m geoview.app --server --agent --agent-provider ollama --agent-model MODEL_ID
 ```
 
-Use `--agent-base-url` for a non-default local or OpenAI-compatible endpoint:
+For LM Studio, use the model ID served by LM Studio. Pass `--agent-base-url` if the server
+uses a different address:
 
-```powershell
-python -m geoview.app --agent `
-    --agent-provider lmstudio `
-    --agent-base-url http://127.0.0.1:1234/v1 `
-    --agent-model some-model-id
+```console
+python -m geoview.app --server --agent --agent-provider lmstudio --agent-model MODEL_ID --agent-base-url http://127.0.0.1:1234/v1
 ```
+
+Open http://localhost:8080/ and select the reservoir model on Home.
 
 The matching environment variables are `GEOVIEW_AGENT_PROVIDER`,
 `GEOVIEW_AGENT_MODEL`, and `GEOVIEW_AGENT_BASE_URL`.

@@ -1,22 +1,16 @@
-"""In-app chat with GeoAgent + result auto-pickup.
-
-A floating button on the Home tab opens a chat panel talking to the real GeoAgent
-(served by a local ``langgraph dev`` server). When the agent computes a reservoir
-model it writes a result artifact following the GeoView contract (see
-``GeoAgent/src/GeoAgent/tools/geoview_bridge.py``). A background watcher notices new
-results and routes them to a display handler; ``field_states`` results are applied to
-the loaded model so the 3D view updates automatically.
-"""
+"""GeoAgent conversations, scenario selection and workflow results."""
 import asyncio
 import json
 import logging
+import shutil
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID, uuid4
 
 import numpy as np
 from trame.app import asynchronous
-from trame.widgets import html
+from trame.widgets import client, html
 from trame.widgets import vuetify3 as vuetify
 
 try:
@@ -31,6 +25,7 @@ from .agent_results import (
     TransientAgentResultError,
     apply_staged_field_states,
     build_model_snapshot,
+    canonical_model_path,
     load_field_states,
     read_latest_run_id,
     read_run_manifest,
@@ -38,14 +33,15 @@ from .agent_results import (
     to_spatial_states,
 )
 from .agent_text import TEXT
+from . import artifacts, scenarios
+from .detach import tab_move
 from .config import (
     CHAT_LANG,
-    AGENT_DIR_NAME,
-    AGENT_PROFILE,
     AGENT_RESULT_DIR,
     FIELD,
     agent_enabled,
     ctrl,
+    server,
     state,
 )
 
@@ -80,18 +76,34 @@ _FIELD_TO_METRIC = {
     "reservoir": 0.158987295,
 }
 
-(AGENT_RESULT_DIR / "results").mkdir(parents=True, exist_ok=True)
+if agent_enabled:
+    (AGENT_RESULT_DIR / "results").mkdir(parents=True, exist_ok=True)
 
 state.agentMode = bool(agent_enabled)
-state.showChat = False
+state.chat_id = None
+state.creatingChat = False
+state.scenarios = []
+state.scenario_id = "base"
+state.scenario_name = ""
+state.scenario_error = ""
+state.scenario_form = False
+state.scenario_label = ""
+state.scenario_inputs = []
+state.scenario_base = ""
+RU = CHAT_LANG == "ru"
+BASE_LABEL = "Базовый вариант" if RU else "Base case"
+state.chat_list = []
 state.chat_messages = []
+# A submit event can arrive before a separate draft update. Send both together.
 state.chat_input = ""
+state.client_only("chat_input")
 state.chat_busy = False
 state.chat_run_id = ""
 state.chat_stopping = False
 state.chat_recovering = False
-state.chat_approach = "vs" if AGENT_PROFILE == "pro" else "workflow"
-state.agent_result_dir = str(AGENT_RESULT_DIR)
+state.chat_status = ""
+state.chat_retry = False
+ASSISTANT_ID = "GeoAgent"
 
 # Pending tool approval (a LangGraph interrupt), or None. Rendered as a card in
 # the panel; the run stays paused server-side until it is answered.
@@ -99,88 +111,30 @@ state.pending_approval = None
 
 # LangGraph conversation thread (kept across messages for dialogue context).
 _thread_id = None
-
-APPROACHES = {
-    "workflow": ("Workflow", "GeoAgentWorkflows"),
-    "solo": ("Solo", "GeoAgentSolo"),
-    "v": ("Team · V", "GeoAgentTeamV"),
-    "vs": ("Team · VS", "GeoAgentTeamVS"),
-    "vsc": ("Team · VSC", "GeoAgentTeamVSC"),
-}
-state.chat_approach_items = [
-    {"title": label, "value": key} for key, (label, _) in APPROACHES.items()
-]
-
-
-def _assistant_id():
-    if AGENT_PROFILE == "pro":
-        return APPROACHES[state.chat_approach][1]
-    return "GeoAgent"
-
-
-def change_approach(value):
-    global _thread_id
-    if (
-        AGENT_PROFILE != "pro" or not isinstance(value, str) or value not in APPROACHES
-        or state.chat_busy or state.pending_approval
-        or state.simulating or state.loading
-        or state.chat_stopping
-    ):
-        return
-    if value == state.chat_approach:
-        return
-    with state:
-        state.chat_approach = value
-        _thread_id = None
-        state.chat_run_id = ""
-        state.chat_recovering = False
-        _announced_tool_call_ids.clear()
-        _forecast_notice_state.update(running=False, result_pending=False)
-        if state.chat_messages:
-            _append_message("system", TEXT["new_dialogue"].format(mode=APPROACHES[value][0]))
-
-
-ctrl.change_approach = change_approach
-
-
-def _running_jobs(thread_id, run_id):
-    root = Path(__file__).resolve().parents[3] / AGENT_DIR_NAME / "output" / "runs"
-    for path in root.glob(f"{thread_id}*/*/jobs/*.json"):
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if (
-            record.get("thread_id") == thread_id
-            and record.get("run_id") == run_id
-            and record.get("status") in {"starting", "running"}
-        ):
-            return True
-    return False
-
+_history_path = AGENT_RESULT_DIR / "chats-public.json"
+_chats = {}
+_pending_chat_id = None
+_chat_locked = "chat_busy || !!pending_approval || loading || simulating || optimizing || chat_stopping"
 
 @asynchronous.task
 async def chat_stop(**kwargs):
-    """Cancel supported team runs; unlock only after their Julia jobs finish."""
+    """Cancel the active conversation run through LangGraph."""
     global _thread_id
-    if (
-        AGENT_PROFILE != "pro" or state.chat_approach == "workflow"
-        or not _thread_id or not state.chat_run_id
-    ):
+    if not _thread_id or not state.chat_run_id or state.chat_stopping or not state.chat_busy:
         return
     thread_id, run_id = _thread_id, state.chat_run_id
-    state.chat_stopping = True
+    with state:
+        state.chat_stopping = True
+        state.chat_status = TEXT["stopping"]
     try:
-        control = AGENT_RESULT_DIR / "control"
-        control.mkdir(parents=True, exist_ok=True)
-        (control / f"cancel_{thread_id}.flag").write_text(run_id, encoding="utf-8")
-        await _agent_client().runs.cancel(thread_id, run_id, wait=True)
-        for _ in range(80):
-            if not _running_jobs(thread_id, run_id):
-                break
-            await asyncio.sleep(0.25)
-        else:
-            raise TimeoutError(TEXT["stop_pending"])
+        await asyncio.wait_for(_agent_client().runs.cancel(thread_id, run_id, wait=True), 10)
     except Exception as err:  # noqa: BLE001 - keep the chat locked until a stop is confirmed
         if thread_id == _thread_id:
-            _append_message("system", TEXT["stop_failed"].format(error=_error_detail(err)))
+            with state:
+                state.chat_stopping = False
+                state.chat_recovering = True
+                state.chat_status = TEXT["recovering"]
+                _append_message("system", TEXT["stop_failed"].format(error=_error_detail(err)))
         return
     if thread_id != _thread_id:
         return
@@ -191,6 +145,8 @@ async def chat_stop(**kwargs):
         state.chat_busy = False
         state.chat_run_id = ""
         state.pending_approval = None
+        state.chat_retry = False
+        _exclude_unfinished_turn()
         _append_message("system", TEXT["stopped"])
 
 
@@ -199,17 +155,364 @@ _announced_tool_call_ids = set()
 _forecast_notice_state = {"running": False, "result_pending": False}
 
 
+def _can_switch_chat(*, from_sidebar=False):
+    return not any((state.chat_busy, state.pending_approval, state.loading,
+                    state.simulating, state.optimizing, state.editingModel and not from_sidebar, state.chat_stopping))
+
+
+def _refresh_files(activate=False):
+    if not state.loadedModelPath:
+        return
+    active = scenarios.current(_chats[state.chat_id])
+    opt = active.get("optimization")
+    folder = calculation_dir(opt["run_id"]) if opt else None
+    run = active.get("simulation", {}).get("run_id")
+    artifacts.refresh(activate=activate, optimization=folder,
+                      simulation=calculation_dir(run) if run else None)
+
+
+def _activate_thread(chat):
+    global _thread_id
+    state.chat_retry = False
+    _thread_id = scenarios.current(chat).get("thread_id")
+    _announced_tool_call_ids.clear()
+    _forecast_notice_state.update(running=False, result_pending=False)
+    _refresh_files()
+
+
+def _activate_chat(chat_id):
+    chat = _chats[chat_id]
+    with state:
+        state.chat_id = chat_id
+        state.chat_messages = chat.get("messages", [])
+        if server.protocol:
+            server.force_state_push("chat_input")
+        state.pending_approval = chat.get("approval")
+        state.chat_run_id = ""
+        state.chat_recovering = False
+        _activate_thread(chat)
+        if state.agentMode:
+            state.activeTab = "home"
+
+
+def _choose_model_for_chat():
+    # Keep the current chat intact until the selected deck loads successfully.
+    state.creatingChat = True
+    state.editingModel = True
+    state.loadFailed = state.showHistory = state.showDirList = False
+    state.user_request = ""
+    state.modelPrompt = "Выберите модель для нового чата." if RU else "Choose a model for the new chat."
+
+
+def new_chat():
+    if _can_switch_chat(from_sidebar=True):
+        cancel_selection()
+        _choose_model_for_chat()
+
+
+def selecting_chat():
+    return _pending_chat_id is not None
+
+
+def cancel_selection():
+    global _pending_chat_id
+    _pending_chat_id = None
+    state.creatingChat = False
+    state.modelPrompt = ""
+
+
+def select_chat(chat_id):
+    global _pending_chat_id
+    if (not isinstance(chat_id, str) or chat_id not in _chats
+            or not _can_switch_chat(from_sidebar=True)):
+        return
+    if chat_id == state.chat_id:
+        if state.editingModel:
+            from .home import cancel_model_change
+            cancel_model_change()
+        return
+    cancel_selection()
+    _pending_chat_id = chat_id
+    path = _chats[chat_id].get("model_path")
+    state.user_request = path or ""
+    state.scenario_error = ""
+    state.editingModel = True
+    state.loadFailed = False
+    if path and Path(path).is_file():
+        ctrl.load_file_async()
+    elif path:
+        state.modelPrompt = (f"Файл {Path(path).name} не найден. Укажите новый путь."
+                             if CHAT_LANG == "ru" else f"Cannot find {Path(path).name}. Locate the model file.")
+    else:
+        state.modelPrompt = ("Выберите модель для этой переписки." if CHAT_LANG == "ru"
+                             else "Choose the model for this conversation.")
+
+
+def chat_for_model(path, digest):
+    """Only resume a conversation on explicit selection or reopening its own deck."""
+    if state.creatingChat:
+        return None
+    if _pending_chat_id:
+        previous_digest = _chats[_pending_chat_id].get("model_digest")
+        if previous_digest and previous_digest != digest:
+            raise ValueError("Файл отличается от модели этого чата. Выберите исходный файл."
+                             if CHAT_LANG == "ru" else "This file differs from the model used in this chat.")
+        return _pending_chat_id
+    chat = _chats[state.chat_id]
+    previous = chat.get("model_path")
+    if (previous and not Path(previous).is_file() and chat.get("model_digest") == digest):
+        return state.chat_id
+    if (previous and canonical_model_path(previous) == canonical_model_path(path)
+            and chat.get("model_digest") in (None, digest)):
+        return state.chat_id
+    if not previous and not chat.get("messages") and not _thread_id:
+        return state.chat_id
+    return None
+
+
+def bind_model(chat_id, path, *, restore_base=False):
+    if chat_id is None:
+        chat_id = uuid4().hex
+        _chats[chat_id] = {}
+    cancel_selection()
+    chat = _chats[chat_id]
+    if restore_base:
+        chat["active_scenario"] = "base"
+    chat.update(model_path=path, model_digest=FIELD["base_digest"])
+    scenarios.current(chat)["digest"] = FIELD["inputs"].digest
+    _activate_chat(chat_id)
+    publish_scenarios()
+    _save_chat()
+
+
+def scenario_for_chat(chat_id, *, base=False):
+    if not chat_id:
+        return {}
+    chat = _chats[chat_id]
+    if base and not chat.get("approval"):
+        return scenarios.variants(chat)["base"]
+    return scenarios.current(chat)
+
+
+def publish_scenarios():
+    chat = _chats[state.chat_id]
+    key = chat.get("active_scenario", "base")
+    cases = scenarios.variants(chat)
+    items = []
+    for uid, case in cases.items():
+        opt = case.get("optimization")
+        items.append(dict(
+            id=uid, name=case.get("name", BASE_LABEL),
+            parent=cases[case["parent"]].get("name", BASE_LABEL) if case.get("parent") else "",
+            simulated=bool(case.get("simulation")), optimized=bool(opt),
+            gain=opt.get("gain") if opt else None,
+        ))
+    state.scenarios = items
+    state.scenario_id = key
+    state.scenario_base = Path(chat["model_path"]).name
+    state.scenario_name = cases[key].get("name", BASE_LABEL)
+    state.scenario_inputs = list(FIELD["inputs"].files)
+    state.scenario_error = ""
+    state.scenario_form = False
+    state.scenario_label = ""
+    artifacts.set_inputs(FIELD["inputs"])
+
+
+def commit_scenario(uid, case):
+    chat = _chats[state.chat_id]
+    scenarios.variants(chat)[uid] = case
+    chat["active_scenario"] = uid
+    publish_scenarios()
+    _activate_thread(chat)
+    _save_chat()
+
+
+@asynchronous.task
+async def switch_scenario(uid):
+    from .home import open_workspace
+
+    if not isinstance(uid, str) or not _can_switch_chat() or uid == state.scenario_id:
+        return
+    chat = _chats[state.chat_id]
+    if uid in scenarios.variants(chat):
+        await open_workspace(chat["model_path"], uid, chat["scenarios"][uid])
+
+
+@asynchronous.task
+async def create_scenario(name):
+    await _fork_scenario(name.strip())
+
+
+@asynchronous.task
+async def save_input(token, target, text):
+    if (not _can_switch_chat() or token != state.scenario_download
+            or target != state.input_name or not isinstance(text, str)):
+        return
+    case = scenarios.current(_chats[state.chat_id])
+    if not case.get("path") or state.scenario_id == "base" or target not in FIELD["inputs"].files:
+        return
+    await _fork_scenario(case["name"], target, text, editing=True)
+
+
+async def _fork_scenario(name, target="", source="", *, editing=False):
+    from .home import _load_error, open_workspace
+
+    if not _can_switch_chat():
+        return
+    chat = _chats[state.chat_id]
+    try:
+        with state:
+            state.loading = True
+            state.scenario_error = ""
+        if not editing and (not name or len(name) > 80 or any(
+                i["name"].casefold() == name.casefold() for i in state.scenarios)):
+            raise ValueError("Укажите уникальное название" if RU else "Choose a unique name")
+        inputs = FIELD["inputs"]
+        if target and target not in inputs.files:
+            raise ValueError("Неизвестный файл модели" if RU else "Unknown input file")
+        replacement = None
+        if (await asyncio.to_thread(scenarios.inspect_inputs, inputs.deck)).digest != inputs.digest:
+            raise ValueError("Изменились исходные данные" if RU else "Input files have changed")
+        if editing:
+            replacement = scenarios.edited_bytes(inputs.files[target], source)
+            if replacement is None:
+                with state:
+                    artifacts.close_input()
+                    state.loading = False
+                return
+        path = await asyncio.to_thread(scenarios.fork, inputs, AGENT_RESULT_DIR / "scenarios", target, replacement)
+        # Publish the new input set only after the model loaded. Old results
+        # and agent runs belong to the previous inputs.
+        uid = state.scenario_id if editing else path.parent.name
+        parent = scenarios.current(chat)["parent"] if editing else state.scenario_id
+        case = dict(name=name, path=str(path), parent=parent)
+        await open_workspace(chat["model_path"], uid, case)
+        if state.scenario_error:
+            # Only discard the private copy allocated by this failed fork.
+            if scenarios.variants(chat).get(uid, {}).get("path") != str(path):
+                await asyncio.to_thread(shutil.rmtree, path.parent, ignore_errors=True)
+            return
+    except Exception as err:
+        with state:
+            state.scenario_error = _load_error(err)
+            state.loading = False
+
+
+ctrl.switch_scenario = switch_scenario
+ctrl.create_scenario = create_scenario
+ctrl.save_input = save_input
+
+
+def calculation_dir(run_id=None):
+    if not agent_enabled:
+        return None
+    run = UUID(run_id) if run_id else uuid4()
+    return AGENT_RESULT_DIR / "calculations" / run.hex
+
+
+def remember_result(kind, **result):
+    if agent_enabled:
+        scenarios.current(_chats[state.chat_id])[kind] = result
+        if kind == "optimization":
+            notice = "Результаты в «Артефактах»." if RU else "Results available in Artifacts."
+            _append_message("system", f"{state.scenario_name} · NPV {result['gain']:+.1f}%. {notice}")
+        publish_scenarios()
+        _refresh_files()
+        _save_chat()
+
+
+def read_chat_simulation(field, path, case):
+    from .simulation import read_simulation
+
+    result = case.get("simulation")
+    if not result:
+        return None, None
+    if "agent_run" in result:
+        manifest = read_run_manifest(AGENT_RESULT_DIR / "results", result["agent_run"])
+        if not manifest.get("thread_id") or manifest["thread_id"] not in case.get("threads", []):
+            raise InvalidAgentResultError("Result belongs to another scenario")
+        return None, prepare_field_states(manifest, field, path)
+    directory = calculation_dir(result["run_id"])
+    return str(directory), read_simulation(directory)
+
+
+def _publish_chat_list():
+    entries = []
+    for chat_id, chat in reversed(_chats.items()):
+        first_message = next(
+            (msg["text"] for msg in chat.get("messages", []) if msg["role"] == "user"),
+            "",
+        )
+        path = chat.get("model_path")
+        if first_message or path:
+            entries.append({
+                "id": chat_id,
+                "title": first_message.splitlines()[0] if first_message else TEXT["new_chat"],
+                "model": Path(path).name if path else ("Указать модель" if CHAT_LANG == "ru" else "Choose model"),
+                "path": path,
+            })
+    state.chat_list = entries
+
+
+@state.change("chat_id", "chat_messages", "pending_approval")
+def _save_chat(**_):
+    if not agent_enabled or state.chat_id not in _chats:
+        return
+    chat = _chats[state.chat_id]
+    case = scenarios.current(chat)
+    case["thread_id"] = _thread_id
+    if _thread_id and _thread_id not in case.setdefault("threads", []):
+        case["threads"].append(_thread_id)
+    chat.update(messages=state.chat_messages, approval=state.pending_approval)
+    _publish_chat_list()
+    try:
+        temporary = _history_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(
+            {"active": state.chat_id, "chats": _chats}, ensure_ascii=False,
+        ), encoding="utf-8")
+        temporary.replace(_history_path)
+    except (OSError, ValueError):
+        logger.exception("Could not save GeoAgent chat history")
+
+
+def _restore_chats():
+    try:
+        history = json.loads(_history_path.read_text(encoding="utf-8"))
+        chats = history["chats"]
+        current = history["active"]
+        if current not in chats or any(
+            not isinstance(chat, dict) for chat in chats.values()
+        ):
+            raise ValueError("Invalid chat history")
+        _chats.update(chats)
+        state.recentFiles = list(dict.fromkeys(
+            chat["model_path"] for chat in reversed(chats.values()) if chat.get("model_path")
+        ))
+        _activate_chat(current)
+        if chats[current].get("model_path"):
+            state.user_request = chats[current]["model_path"]
+            if not Path(state.user_request).is_file():
+                state.modelPrompt = ("Файл модели не найден. Укажите новый путь или откройте другую модель."
+                                     if CHAT_LANG == "ru" else "Model file missing. Locate it or open another model.")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        logger.exception("Could not read GeoAgent chat history")
+        _chats.clear()
+    if not _chats:
+        chat_id = uuid4().hex
+        _chats[chat_id] = {}
+        _activate_chat(chat_id)
+    _publish_chat_list()
+
+
+if agent_enabled:
+    _restore_chats()
+
+
 # ── Tool approvals (LangGraph interrupts) ─────────────────────────────────
 #
-# GeoAgent pauses the graph with ``interrupt([HumanInterrupt])`` before anything
-# irreversible: a shell command, Julia code, overwriting a file. The pause lives
-# in the checkpointed thread, so closing the panel does not cancel or approve it
-# — only an explicit answer resumes the run.
-#
-# The audience here is reservoir engineers, not developers, so the card leads
-# with a plain sentence and shows the raw argument underneath.
-
-
+# An optimization preview stays paused on its original thread until the user responds.
 
 
 def _extract_interrupt(part):
@@ -242,16 +545,14 @@ def _build_approval(request):
     )
     fields = []
     for key, value in raw_args.items():
-        summary, label, code_block = TEXT["approval_args"].get(key, (None, key, False))
+        label = key
         if optimization:
             label = TEXT["opt_labels"].get(key, key)
             value = TEXT["opt_values"].get(str(value), value)
             if key == "economics" and isinstance(value, dict):
-                value = "\n".join(f"{TEXT["npv_labels"].get(name, name)}: {number}" for name, number in value.items())
-        if summary and len(fields) == 0:
-            headline = summary
+                value = "\n".join(f"{TEXT['npv_labels'].get(name, name)}: {number}" for name, number in value.items())
         fields.append(
-            {"key": key, "label": label, "value": str(value), "code": code_block}
+            {"key": key, "label": label, "value": str(value)}
         )
 
     # A single scalar argument can be corrected in the text box. Anything with
@@ -315,8 +616,6 @@ def _extract_workflow_status(part):
 _TOOL_NOTICES = TEXT["tool_notices"]
 
 
-
-
 def _tool_notice(part):
     data = getattr(part, "data", None)
     if not isinstance(data, (list, tuple)) or not data:
@@ -326,23 +625,23 @@ def _tool_notice(part):
         return None, None, ""
     for call in msg.get("tool_calls") or []:
         # Streamed chunks after the first carry the arguments without a name.
-        if isinstance(call, dict) and call.get("name") and (
-            call.get("name") in _TOOL_NOTICES
-            or (AGENT_PROFILE == "pro" and state.chat_approach != "workflow")
-        ):
+        if isinstance(call, dict) and call.get("name") in _TOOL_NOTICES:
             call_id = call.get("id")
             name = call["name"]
             return (
                 call_id if isinstance(call_id, str) else None,
                 name,
-                _TOOL_NOTICES.get(name, f"🔧 {name}…"),
+                _TOOL_NOTICES.get(name, f"{name}…"),
             )
     return None, None, ""
 
 
 def _append_message(role, text):
     "Append a chat message (reassign list so trame reacts)."
-    state.chat_messages = state.chat_messages + [{"role": role, "text": text}]
+    message = {"role": role, "text": text}
+    if role == "user":
+        message["scenario"] = state.scenario_id
+    state.chat_messages = [*state.chat_messages, message]
 
 
 def _append_result_applied_notice(workflow_id):
@@ -362,44 +661,6 @@ def _append_result_applied_notice(workflow_id):
 # The agent has no way to query GeoView, so every message carries a snapshot of
 # what is on screen. It is rebuilt each time, which is why "what is loaded?" needs
 # no tool call at all.
-
-
-def _model_summary():
-    "Describe the loaded model from the values the Info tab already computes."
-    snapshot = _structured_model_snapshot()
-    if snapshot is None:
-        return TEXT["no_model"]
-
-    lines = [TEXT["loaded_model"].format(path=snapshot["model_name"])]
-    if snapshot["grid_dimensions"]:
-        nx, ny, nz = snapshot["grid_dimensions"]
-        lines.append(
-            TEXT["grid"].format(
-                nx=nx, ny=ny, nz=nz,
-                total=snapshot["total_cells"], active=snapshot["active_cells"],
-            )
-        )
-    if snapshot["phases"]:
-        lines.append(TEXT["phases"].format(phases=", ".join(snapshot["phases"])))
-    if snapshot["start_date"] and snapshot["end_date"]:
-        lines.append(
-            TEXT["dates"].format(
-                start=snapshot["start_date"], last=snapshot["end_date"],
-                steps=snapshot["time_steps"],
-            )
-        )
-    names = snapshot["well_names"]
-    if names:
-        shown = ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
-        lines.append(TEXT["wells_named"].format(count=len(names), names=shown))
-    elif state.num_wells:
-        lines.append(TEXT["wells_count"].format(count=state.num_wells))
-    attributes = snapshot["state_attributes"]
-    lines.append(
-        TEXT["results_present"].format(attributes=", ".join(attributes)) if attributes
-        else TEXT["results_absent"]
-    )
-    return "\n".join(lines)
 
 
 def _structured_model_snapshot():
@@ -495,39 +756,7 @@ def _last_well_controls(wells, field_units=False):
     return [controls[well] for well in sorted(controls)]
 
 
-def _public_preamble():
-    """State of the app, as facts.
-
-    No instructions on which tool to call — the public agent's own prompt covers
-    that — and nothing telling it to skip questions: it is supposed to ask for the
-    optimization parameters it cannot know.
-    """
-    return TEXT["context_header"] + "\n" + _model_summary()
-
-
 def _graph_input(text):
-    if AGENT_PROFILE == "pro" and state.chat_approach != "workflow":
-        summary = _model_summary()
-        return {
-            "messages": [{"role": "user", "content": (
-                f"[GeoView context]\nLoaded model: {state.loadedModelPath or '(none)'}\n"
-                f"Results directory: {state.agent_result_dir}\n{summary}\n"
-                f"Answer language: {'Russian' if CHAT_LANG == 'ru' else 'English'}.\n\n"
-                f"User message: {text}"
-            )}],
-            "app_context": {
-                "loaded_model_path": state.loadedModelPath or "",
-                "results_dir": state.agent_result_dir,
-                "language": CHAT_LANG,
-                "user_text": text,
-                "model_summary": summary[:600],
-                "recent_models": list(state.recentFiles or [])[-5:],
-            },
-        }
-    if AGENT_PROFILE != "pro":
-        text = _public_preamble() + "\n\n" + TEXT["user_message"].format(text=text)
-        return {"messages": [{"role": "user", "content": text}]}
-
     trusted_inputs = {}
     if state.loadedModelPath:
         trusted_inputs["deck_path"] = state.loadedModelPath
@@ -540,122 +769,93 @@ def _graph_input(text):
     }
 
 
-def _extract_ai_text(part):
-    """Text deltas for Solo/Team; Workflow uses final graph updates instead."""
-    if not (getattr(part, "event", "") or "").startswith("messages"):
-        return ""
-    data = getattr(part, "data", None)
-    if not isinstance(data, (list, tuple)) or not data or not isinstance(data[0], dict):
-        return ""
-    if len(data) > 1 and isinstance(data[1], dict) and "nostream" in data[1].get("tags", []):
-        return ""
-    message = data[0]
-    if message.get("type") not in ("ai", "AIMessageChunk", "AIMessage"):
-        return ""
-    content = message.get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(b.get("text", "") for b in content if isinstance(b, dict))
-    return ""
-
-
 async def _consume(client, *, thread_id=None, assistant_id=None, **stream_kwargs):
-    """Render one fixed conversation, holding team answers until their verdict."""
+    """Render updates for the active GeoAgent thread."""
     thread_id = thread_id if thread_id is not None else _thread_id
-    assistant_id = assistant_id or _assistant_id()
-    team = AGENT_PROFILE == "pro" and state.chat_approach != "workflow"
+    assistant_id = assistant_id or ASSISTANT_ID
     assistant_idx = None
-    held_text = ""
-    completed = False
+    answered = False
     announced = set()
 
-    def release(keep=True):
-        nonlocal held_text
-        if keep and held_text and not state.chat_stopping and thread_id == _thread_id:
-            _append_message("assistant", held_text)
-        held_text = ""
-
-    try:
-        async for part in client.runs.stream(
-            thread_id,
-            assistant_id,
-            stream_mode=["messages-tuple", "updates", "custom"],
-            on_disconnect="continue",
-            config={"recursion_limit": 120},
-            **stream_kwargs,
-        ):
-            if thread_id != _thread_id:
-                return
-            event = getattr(part, "event", "") or ""
-            data = getattr(part, "data", None)
-            if event == "metadata" and isinstance(data, dict):
+    async for part in client.runs.stream(
+        thread_id,
+        assistant_id,
+        stream_mode=["messages-tuple", "updates", "custom"],
+        on_disconnect="continue",
+        config={"recursion_limit": 120},
+        **stream_kwargs,
+    ):
+        if thread_id != _thread_id:
+            return
+        if state.chat_stopping:
+            continue
+        event = getattr(part, "event", "") or ""
+        data = getattr(part, "data", None)
+        if event == "metadata" and isinstance(data, dict):
+            with state:
                 state.chat_run_id = str(data.get("run_id") or "")
+                state.chat_status = TEXT["working"]
+            continue
+        if event == "error":
+            # A terminal graph error is not a dropped connection to LangGraph.
+            detail = data.get("message", "") if isinstance(data, dict) else str(data)
+            kind = data.get("error", "") if isinstance(data, dict) else ""
+            _fail_request(_failure_message(detail, kind), retry="input" in stream_kwargs,
+                          tools=bool(announced))
+            return
+        if event.startswith("custom") and isinstance(data, dict) and data.get("type") == "model_wait":
+            with state:
+                state.chat_status = TEXT["waiting_model"]
+            continue
+        request = _extract_interrupt(part)
+        if request is not None:
+            with state:
+                state.pending_approval = {
+                    **_build_approval(request),
+                    "thread_id": thread_id,
+                    "assistant_id": assistant_id,
+                }
+                _append_message("system", TEXT["approval_pending"])
+            return
+        status = _extract_workflow_status(part)
+        if status:
+            with state:
+                _append_message("system", status)
+            continue
+        tool_call_id, tool_name, notice = _tool_notice(part)
+        notice_key = tool_call_id or notice
+        if notice and notice_key not in announced:
+            announced.add(notice_key)
+            if tool_call_id in _announced_tool_call_ids:
                 continue
-            if event == "error":
-                raise RuntimeError(data.get("message", "Agent run failed") if isinstance(data, dict) else str(data))
-            if state.chat_stopping:
-                continue
-            request = _extract_interrupt(part)
-            if request is not None:
-                with state:
-                    release()
-                    state.pending_approval = {
-                        **_build_approval(request),
-                        "thread_id": thread_id,
-                        "assistant_id": assistant_id,
-                    }
-                    _append_message("system", TEXT["approval_pending"])
-                return
-            if team and event.startswith("custom") and isinstance(data, dict) and "stage" in data:
-                key = str(data["stage"])
-                detail = str(data.get("detail", ""))
-                text = TEXT["stage_notices"].get(key, "🔹 {key}: {detail}").format(
-                    key=key, detail=detail
-                )
-                with state:
-                    release(keep=key != "verify" or detail.lstrip().startswith("✅"))
-                    _append_message("system", text)
-                continue
-            status = _extract_workflow_status(part)
-            if status:
-                with state:
-                    _append_message("system", status)
-                continue
-            tool_call_id, tool_name, notice = _tool_notice(part)
-            notice_key = tool_call_id or notice
-            if notice and notice_key not in announced:
-                announced.add(notice_key)
-                if tool_call_id in _announced_tool_call_ids:
-                    continue
-                if tool_call_id is not None:
-                    _announced_tool_call_ids.add(tool_call_id)
-                with state:
-                    release()
-                    _append_message("system", notice)
-                    if tool_name == "run_forecast":
-                        _forecast_notice_state["running"] = True
-                        if _forecast_notice_state["result_pending"]:
-                            _append_message("system", TEXT["states_applied"])
-                            _forecast_notice_state.update(running=False, result_pending=False)
-                continue
-            if team:
-                held_text += _extract_ai_text(part)
-                continue
-            answer = _extract_agent_text(part)
-            if answer:
-                with state:
-                    if assistant_idx is None:
-                        _append_message("assistant", answer)
-                        assistant_idx = len(state.chat_messages) - 1
-                    else:
-                        msgs = list(state.chat_messages)
-                        msgs[assistant_idx] = {"role": "assistant", "text": answer}
-                        state.chat_messages = msgs
-        completed = True
-    finally:
-        with state:
-            release(keep=completed)
+            if tool_call_id is not None:
+                _announced_tool_call_ids.add(tool_call_id)
+            with state:
+                state.chat_status = TEXT["working"]
+                answered = False
+                _append_message("system", notice)
+                if tool_name == "run_forecast":
+                    _forecast_notice_state["running"] = True
+                    if _forecast_notice_state["result_pending"]:
+                        _append_message("system", TEXT["states_applied"])
+                        _forecast_notice_state.update(running=False, result_pending=False)
+            continue
+        answer = _extract_agent_text(part)
+        if answer:
+            answered = True
+            with state:
+                if assistant_idx is None:
+                    _append_message("assistant", answer)
+                    assistant_idx = len(state.chat_messages) - 1
+                else:
+                    msgs = list(state.chat_messages)
+                    msgs[assistant_idx] = {"role": "assistant", "text": answer}
+                    state.chat_messages = msgs
+    if thread_id != _thread_id or state.chat_stopping:
+        return
+    # Declining a proposal can finish the workflow without another assistant message.
+    if not answered and "input" in stream_kwargs:
+        _fail_request(TEXT["no_answer"], retry=True, tools=bool(announced))
 
 
 def _agent_unavailable():
@@ -670,22 +870,72 @@ def _agent_unavailable():
     return True
 
 
-def _agent_client():
-    return get_client(url=AGENT_URL, timeout=_AGENT_TIMEOUT)
+def _agent_client(timeout=_AGENT_TIMEOUT):
+    return get_client(url=AGENT_URL, timeout=timeout)
 
 
 def _error_detail(error):
     return str(error).strip() or type(error).__name__
 
 
-async def _recover_run():
-    """Keep a disconnected conversation locked until its server run settles."""
+def _failure_message(detail, kind=""):
+    info = f"{kind} {detail}".lower()
+    if "504" in info or "timeout" in info or "timed out" in info:
+        return TEXT["timeout"] + (" (HTTP 504)" if "504" in info else "")
+    if "no message from model" in info:
+        return TEXT["no_answer"]
+    return TEXT["agent_error"].format(error=detail or kind)
+
+
+def _last_question():
+    return next((i for i in reversed(range(len(state.chat_messages)))
+                 if state.chat_messages[i]["role"] == "user"), None)
+
+
+def _exclude_unfinished_turn():
+    # A tool announcement or partial reply must not make a stopped turn replayable.
+    index = _last_question()
+    if index is not None:
+        messages = state.chat_messages.copy()
+        messages[index] = {**messages[index], "interrupted": True}
+        state.chat_messages = messages
+
+
+def _fail_request(message, *, retry, tools=False):
     global _thread_id
+    with state:
+        # A failed checkpoint can still contain unanswered tool calls.
+        _thread_id = None
+        state.chat_run_id = ""
+        state.chat_busy = False
+        state.chat_recovering = False
+        state.chat_retry = retry
+        _exclude_unfinished_turn()
+        _append_message("system", message + (" " + TEXT["check_tools"] if tools else ""))
+
+
+def _completed_history(history):
+    """Only replay completed turns from the active scenario."""
+    messages = []
+    user = None
+    for msg in history:
+        if msg["role"] == "user":
+            same_case = msg.get("scenario", "base") == state.scenario_id
+            user = msg["text"] if same_case and not msg.get("interrupted") else None
+        elif msg["role"] == "assistant" and user:
+            messages.extend(({"role": "user", "content": user},
+                             {"role": "assistant", "content": msg["text"]}))
+            user = None
+    return messages[-12:]
+
+
+async def _recover_run():
+    """Recover a dropped stream without starting a second run."""
     if not state.chat_recovering or state.chat_stopping or not _thread_id:
         return
     thread_id, run_id = _thread_id, state.chat_run_id
     show_answer = bool(run_id)
-    client = _agent_client()
+    client = _agent_client(timeout=5)
     try:
         if not run_id:
             runs = await client.runs.list(thread_id, limit=1)
@@ -704,19 +954,16 @@ async def _recover_run():
         status = run["status"]
         if status not in {"success", "error", "timeout", "interrupted", "cancelled"}:
             return
-        if _running_jobs(thread_id, run_id):
-            return
         snapshot = await client.threads.get_state(thread_id)
-    except Exception as err:  # noqa: BLE001 - transport failures must not unlock a live run
-        if getattr(getattr(err, "response", None), "status_code", None) == 404 and thread_id == _thread_id:
-            with state:
-                _thread_id = None
-                state.chat_run_id = ""
-                state.chat_recovering = False
-                state.chat_busy = False
-                _append_message("system", TEXT["server_restarted"])
+    except Exception as err:
+        if thread_id != _thread_id or state.chat_stopping:
+            return
+        if getattr(getattr(err, "response", None), "status_code", None) == 404:
+            _fail_request(TEXT["server_restarted"], retry=state.chat_retry, tools=True)
+        else:
+            _fail_request(TEXT["disconnected"], retry=state.chat_retry, tools=True)
         return
-    if thread_id != _thread_id or state.chat_stopping:
+    if thread_id != _thread_id or state.chat_stopping or not state.chat_recovering:
         return
     interrupts = snapshot.get("interrupts") or [
         item for task in snapshot.get("tasks", []) for item in task.get("interrupts", [])
@@ -730,12 +977,17 @@ async def _recover_run():
         state.chat_recovering = False
         state.chat_busy = False
         state.chat_run_id = ""
+        retry = state.chat_retry
+        state.chat_retry = False
         if request is not None:
             state.pending_approval = {
                 **_build_approval(request), "thread_id": thread_id,
-                "assistant_id": _assistant_id(),
+                "assistant_id": ASSISTANT_ID,
             }
             _append_message("system", TEXT["reconnected_approval"])
+        elif status in {"error", "timeout", "cancelled"}:
+            message = TEXT["timeout"] if status == "timeout" else TEXT["reconnected_status"].format(status=status)
+            _fail_request(message, retry=retry, tools=True)
         elif answer:
             message = {"role": "assistant", "text": answer}
             if state.chat_messages[-1:] != [message]:
@@ -744,13 +996,22 @@ async def _recover_run():
             _append_message("system", TEXT["reconnected_status"].format(status=status))
 
 
-@asynchronous.task
-async def chat_send(**kwargs):
+async def _send(text="", *, retry=False):
     "Send the current input to GeoAgent and stream the reply."
     global _thread_id
-    _ = kwargs
-    text = (state.chat_input or "").strip()
-    if not text or state.chat_busy:
+    history = state.chat_messages
+    if retry:
+        if not state.chat_retry or state.pending_approval:
+            return
+        index = _last_question()
+        if index is None:
+            return
+        text = history[index]["text"]
+        history = history[:index]
+    else:
+        text = (text or "").strip()
+    if (not text or state.chat_busy or state.editingModel
+            or state.loading or state.simulating or state.optimizing):
         return
 
     # While a run is paused the box answers the approval instead of starting a
@@ -765,40 +1026,70 @@ async def chat_send(**kwargs):
         return
 
     with state:
-        _append_message("user", text)
-        state.chat_input = ""
+        if not retry:
+            _append_message("user", text)
+            server.force_state_push("chat_input")
+        else:
+            question = {**state.chat_messages[index], "interrupted": False}
+            state.chat_messages = [*history, question, *state.chat_messages[index + 1:]]
+        state.chat_retry = False
+        state.chat_status = TEXT["connecting"]
         state.chat_busy = True
         state.chat_run_id = ""
 
     thread_id = _thread_id
+    submitted = False
     try:
         client = _agent_client()
+        graph_input = _graph_input(text)
+        if thread_id:
+            try:
+                await asyncio.wait_for(client.threads.get(thread_id), 5)
+            except Exception as err:
+                if getattr(getattr(err, "response", None), "status_code", None) != 404:
+                    raise
+                thread_id = _thread_id = None
         if _thread_id is None:
-            thread = await client.threads.create()
+            thread = await asyncio.wait_for(client.threads.create(), 5)
             _thread_id = thread["thread_id"]
+            _save_chat()
             _announced_tool_call_ids.clear()
             _forecast_notice_state.update(running=False, result_pending=False)
+            graph_input["messages"][:0] = _completed_history(history)
         thread_id = _thread_id
+        submitted = True
         await _consume(
-            client, thread_id=thread_id, assistant_id=_assistant_id(),
-            input=_graph_input(text),
+            client, thread_id=thread_id, assistant_id=ASSISTANT_ID,
+            input=graph_input,
         )
     except Exception as err:  # noqa: BLE001 - surface any transport error in chat
         if thread_id != _thread_id or state.chat_stopping:
-            return  # Stop cancels the stream on purpose; chat_stop reports it.
+            return
         logger.exception("GeoAgent request failed")
-        if getattr(getattr(err, "response", None), "status_code", None) == 404:
-            _thread_id = None
-            state.chat_run_id = ""
-        state.chat_recovering = bool(_thread_id)
+        if not submitted or getattr(getattr(err, "response", None), "status_code", None) == 404:
+            _fail_request(TEXT["send_failed"].format(error=_error_detail(err)), retry=True)
+            return
         with state:
+            state.chat_recovering = bool(_thread_id)
+            state.chat_status = TEXT["recovering"]
+            state.chat_retry = True
             _append_message(
                 "system", TEXT["send_failed"].format(error=_error_detail(err))
             )
     finally:
         with state:
-            if not state.chat_stopping and not state.chat_recovering and (thread_id == _thread_id or _thread_id is None):
+            if not state.chat_stopping and not state.chat_recovering and thread_id == _thread_id:
                 state.chat_busy = False
+
+
+@asynchronous.task
+async def chat_send(text):
+    await _send(text)
+
+
+@asynchronous.task
+async def chat_retry(**kwargs):
+    await _send(retry=True)
 
 
 async def _resume(response_type, text=""):
@@ -814,14 +1105,14 @@ async def _resume(response_type, text=""):
         return
     if (
         approval.get("thread_id", _thread_id) != _thread_id
-        or approval.get("assistant_id", _assistant_id()) != _assistant_id()
+        or approval.get("assistant_id", ASSISTANT_ID) != ASSISTANT_ID
     ):
         with state:
             state.pending_approval = None
             _append_message("system", TEXT["approval_other_thread"])
         return
     thread_id = _thread_id
-    assistant_id = _assistant_id()
+    assistant_id = ASSISTANT_ID
 
     preview_id = approval.get("preview_id")
     loaded_model = state.loadedModelPath if preview_id else None
@@ -855,7 +1146,8 @@ async def _resume(response_type, text=""):
 
     with state:
         state.pending_approval = None
-        state.chat_input = ""
+        server.force_state_push("chat_input")
+        state.chat_status = TEXT["connecting"]
         state.chat_busy = True
         state.chat_run_id = ""
         _append_message("system", note)
@@ -871,17 +1163,18 @@ async def _resume(response_type, text=""):
             return
         logger.exception("GeoAgent resume failed")
         if getattr(getattr(err, "response", None), "status_code", None) == 404:
-            _thread_id = None
-            state.chat_run_id = ""
+            _fail_request(TEXT["server_restarted"], retry=False)
+            return
         state.chat_recovering = bool(_thread_id)
         with state:
+            state.chat_status = TEXT["recovering"]
             _append_message(
                 "system",
                 TEXT["resume_failed"].format(error=_error_detail(err)),
             )
     finally:
         with state:
-            if not state.chat_stopping and not state.chat_recovering and (thread_id == _thread_id or _thread_id is None):
+            if not state.chat_stopping and not state.chat_recovering and thread_id == _thread_id:
                 state.chat_busy = False
 
 
@@ -900,11 +1193,31 @@ async def approval_reject(**kwargs):
 
 
 ctrl.chat_send = chat_send
+ctrl.chat_retry = chat_retry
 ctrl.approval_accept = approval_accept
 ctrl.approval_reject = approval_reject
 
 
 # ── Result auto-pickup (artifact contract) ────────────────────────────────
+
+
+def prepare_field_states(result, field, path):
+    dimensions = tuple(
+        int(value) for value in np.asarray(field.grid.dimens.values).reshape(-1)
+    )
+    try:
+        current_well_names = list(field.wells.names)
+    except (AttributeError, TypeError):
+        current_well_names = []
+    validated = load_field_states(
+        AGENT_RESULT_DIR / "results",
+        result,
+        loaded_model_path=path,
+        grid_dimensions=dimensions,
+        actnum=field.grid.actnum,
+        current_well_names=current_well_names,
+    )
+    return to_spatial_states(validated, grid_dimensions=dimensions, actnum=field.grid.actnum)
 
 
 def _apply_field_states(result):
@@ -919,27 +1232,8 @@ def _apply_field_states(result):
         return
 
     field = FIELD["model"]
-    dimensions = tuple(
-        int(value) for value in np.asarray(field.grid.dimens.values).reshape(-1)
-    )
     try:
-        current_well_names = list(field.wells.names)
-    except (AttributeError, TypeError):
-        current_well_names = []
-    try:
-        validated = load_field_states(
-            AGENT_RESULT_DIR / "results",
-            result,
-            loaded_model_path=state.loadedModelPath,
-            grid_dimensions=dimensions,
-            actnum=field.grid.actnum,
-            current_well_names=current_well_names,
-        )
-        staged = to_spatial_states(
-            validated,
-            grid_dimensions=dimensions,
-            actnum=field.grid.actnum,
-        )
+        staged = prepare_field_states(result, field, state.loadedModelPath)
     except SourceModelMismatchError:
         _append_message(
             "system",
@@ -956,17 +1250,16 @@ def _apply_field_states(result):
 
     # Validation and spatial expansion are complete before the first mutation.
     apply_staged_field_states(field, staged, update_dynamics)
+    state.simulationResultDir = None
+    remember_result("simulation", agent_run=result["run_id"])
 
     state.modelID += 1
+    tab_move("3d")
     _append_result_applied_notice(result.get("workflow_id"))
 
 
 # ── Commands from the agent ───────────────────────────────────────────────
 #
-# The public GeoAgent computes nothing; it asks GeoView to do what the user could
-# do by hand. A handler prepares state and may return a controller to run *after*
-# the state lock is released — load_file_async and simulate_async open their own.
-
 
 def _apply_load_model(result):
     "Open the model the agent picked."
@@ -974,14 +1267,25 @@ def _apply_load_model(result):
     if not data_file:
         _append_message("system", TEXT["load_no_path"])
         return None
-    if state.loading:
+    if state.loading or state.simulating or state.optimizing or state.editingModel:
         _append_message("system", TEXT["load_busy"])
         return None
 
     state.user_request = data_file
     state.activeTab = "home"
     _append_message("system", TEXT["load_started"].format(path=data_file))
-    return ctrl.load_file_async
+
+    owner = _thread_id
+
+    @asynchronous.task
+    async def open_when_idle():
+        chat_id = state.chat_id
+        while state.chat_busy and state.chat_id == chat_id:
+            await asyncio.sleep(0.1)
+        if owner == _thread_id and state.chat_id == chat_id and _can_switch_chat() and state.user_request == data_file:
+            ctrl.load_file_async()
+
+    return open_when_idle
 
 
 def _apply_run_simulation(result):
@@ -1026,7 +1330,7 @@ def _apply_optimization_setup(result):
 
     for key in _OPT_PARAM_KEYS:
         setattr(state, f"opt_{key}", params[key])
-    state.activeTab = "opt"
+    tab_move("opt")
     _append_message(
         "system",
         TEXT["opt_filled"],
@@ -1039,18 +1343,14 @@ def apply_result(result):
 
     Returns a callable to invoke once the state lock is released, or None.
     """
-    if AGENT_PROFILE == "pro" and (
-        not _thread_id or result.get("thread_id") != _thread_id or state.chat_stopping
-    ):
+    if not _thread_id or result.get("thread_id") != _thread_id or state.chat_stopping:
         return None
     if result.get("status") != "ok":
         _append_message("system", "⚠ " + result.get("message", TEXT["result_failed"]))
         return None
 
     handlers = {
-        # Computed by the pro agent and handed over.
         "field_states": _apply_field_states,
-        # Asked of GeoView (GeoAgent).
         "load_model": _apply_load_model,
         "run_simulation": _apply_run_simulation,
         "optimization_setup": _apply_optimization_setup,
@@ -1079,6 +1379,11 @@ async def watch_agent_results(**kwargs):
 
     while True:
         await _recover_run()
+        if state.loading:
+            await asyncio.sleep(0.5)
+            continue
+        with state:
+            _refresh_files(activate=True)
         run_id = None
         try:
             if latest.exists():
@@ -1117,25 +1422,6 @@ async def watch_agent_results(**kwargs):
 # ── UI ────────────────────────────────────────────────────────────────────
 
 
-def render_chat_fab():
-    "Floating action button in the bottom-right corner of the Home tab."
-    with html.Div(
-        v_if="agentMode",
-        style="position: fixed; right: 24px; bottom: 24px; z-index: 2000;"
-    ):
-        with vuetify.VBtn(
-            icon=True,
-            color="primary",
-            size="large",
-            elevation=6,
-            click="showChat = !showChat",
-        ):
-            vuetify.VIcon("mdi-robot-happy-outline", size="large")
-            vuetify.VTooltip(
-                text=TEXT["fab_tooltip"], activator="parent", location="left"
-            )
-
-
 def render_approval_card():
     """Pending-approval card: what the agent wants to do, and the answer buttons.
 
@@ -1164,13 +1450,7 @@ def render_approval_card():
             )
             html.Div(
                 "{{ f.value }}",
-                style=(
-                    "f.code "
-                    "? 'font-family: monospace; font-size: 12px; white-space: pre-wrap; "
-                    "word-break: break-all; background: rgba(0,0,0,0.06); padding: 6px; "
-                    "border-radius: 4px; max-height: 120px; overflow-y: auto;' "
-                    ": 'font-size: 12px; word-break: break-all;'",
-                ),
+                style="font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;",
             )
 
         html.Div(
@@ -1201,85 +1481,54 @@ def render_approval_card():
 
 
 def render_chat_panel():
-    "Chat window anchored to the bottom-right, toggled by the FAB."
+    "Chat alongside the loaded model."
     with html.Div(
-        v_if="showChat",
-        style=(
-            "position: fixed; right: 24px; bottom: 96px; z-index: 2000; "
-            "width: 420px; max-width: 90vw;"
-        ),
+        classes="gv-chat",
+        raw_attrs=['role="region"', 'aria-label="GeoAgent"'],
     ):
         with vuetify.VCard(
-            elevation=12,
-            style="height: 600px; max-height: 70vh;",
-            classes="d-flex flex-column",
+            flat=True,
+            classes="d-flex flex-column fill-height",
         ):
-            with vuetify.VToolbar(density="compact", color="primary"):
-                vuetify.VToolbarTitle("GeoAgent")
-                vuetify.VSpacer()
-                with vuetify.VBtn(icon=True, click="showChat = false"):
-                    vuetify.VIcon("mdi-close")
-
-            if AGENT_PROFILE == "pro":
-                vuetify.VSelect(
-                    model_value=("chat_approach",),
-                    items=("chat_approach_items",),
-                    label=TEXT["mode_label"],
-                    update_modelValue=(ctrl.change_approach, "[$event]"),
-                    disabled=("chat_busy || pending_approval || loading || simulating || chat_stopping",),
-                    density="compact", hide_details=True,
-                    classes="mx-2 mt-2 flex-grow-0 flex-shrink-0",
-                )
-                vuetify.VBtn(
-                    TEXT["stop"],
-                    v_if="chat_busy && chat_approach !== 'workflow' && chat_run_id",
-                    click=ctrl.chat_stop, size="small", color="warning", classes="mx-2 mt-1",
-                )
-
-            with vuetify.VCardText(
-                classes="flex-grow-1 overflow-auto pa-3",
-                style="background-color: rgba(0,0,0,0.02);",
-            ):
-                with html.Div(
+            client.ClientStateChange(value="chat_messages", trigger_on_create=True, change="window.gv?.chat()")
+            with vuetify.VCardText(classes="gv-chat-messages", raw_attrs=['role="log"']):
+                html.P(
+                    TEXT["empty_state"],
                     v_if="chat_messages.length === 0",
-                    classes="text-center text-medium-emphasis mt-4",
-                ):
-                    html.Div(TEXT["empty_state"])
+                    classes="text-medium-emphasis",
+                )
                 with html.Div(
                     v_for="msg, i in chat_messages",
                     key="i",
-                    classes="mb-2 d-flex",
-                    style=(
-                        "msg.role === 'user' ? 'justify-content: flex-end' : "
-                        "'justify-content: flex-start'",
-                    ),
+                    raw_attrs=[":class=\"['gv-chat-message', 'gv-chat-' + msg.role]\""],
                 ):
-                    html.Div(
-                        "{{ msg.text }}",
-                        style=(
-                            "msg.role === 'user' "
-                            "? 'white-space: pre-wrap; max-width: 85%; padding: 8px 12px; "
-                            "border-radius: 12px; background:#1976d2; color:white;' "
-                            ": (msg.role === 'system' "
-                            "? 'white-space: pre-wrap; max-width: 100%; font-size: 12px; "
-                            "font-style: italic; color:#666; text-align:center; width:100%' "
-                            ": 'white-space: pre-wrap; max-width: 85%; padding: 8px 12px; "
-                            "border-radius: 12px; background:#eceff1; color:#111;')",
-                        ),
-                    )
+                    html.Div("{{ msg.text }}")
 
             render_approval_card()
 
-            vuetify.VProgressLinear(v_if="chat_busy", indeterminate=True, color="primary")
+            with html.Div(v_if="chat_busy", classes="gv-panel-bar text-body-2 text-medium-emphasis",
+                          raw_attrs=['role="status"']):
+                vuetify.VProgressCircular(indeterminate=True, color="primary", size=16, width=2)
+                html.Span("{{ chat_status }}")
+                vuetify.VBtn(
+                    TEXT["stop"], v_if="chat_run_id", disabled=("chat_stopping",),
+                    classes="ml-auto", click=ctrl.chat_stop, size="small", color="warning", variant="tonal",
+                )
+            vuetify.VBtn(
+                TEXT["retry"], prepend_icon="mdi-refresh", size="small", variant="text",
+                classes="align-self-center mb-2", color="primary", click=ctrl.chat_retry,
+                v_if="chat_retry && !chat_busy && !pending_approval",
+                disabled=("loading || simulating || optimizing || editingModel",),
+            )
 
-            with vuetify.VCardActions(classes="pa-2"):
+            with vuetify.VCardActions(classes="gv-composer"):
                 # While an approval is pending the box answers it rather than
                 # starting a second run, so the placeholder has to say so —
                 # a silently repurposed input is how people approve the wrong
                 # thing.
                 vuetify.VTextField(
                     v_model=("chat_input",),
-                    placeholder=(
+                    label=(
                         "pending_approval "
                         "? (pending_approval.allow_edit "
                         f"? '{TEXT['input_placeholder_edit']}' "
@@ -1290,17 +1539,50 @@ def render_chat_panel():
                     variant="outlined",
                     hide_details=True,
                     disabled=(
-                        "chat_busy || (pending_approval && "
+                        "loading || simulating || optimizing || editingModel || chat_busy || (pending_approval && "
                         "!pending_approval.allow_edit && "
                         "!pending_approval.allow_respond)",
                     ),
-                    bg_color=("pending_approval ? 'amber-lighten-5' : undefined",),
-                    v_on_keyup_enter=ctrl.chat_send,
+                    v_on_keyup_enter=(ctrl.chat_send, "[chat_input]"),
                 )
-                with vuetify.VBtn(
-                    icon=True,
-                    color="primary",
-                    click=ctrl.chat_send,
-                    disabled=("chat_busy",),
-                ):
-                    vuetify.VIcon("mdi-send")
+                vuetify.VBtn(
+                    icon="mdi-arrow-up", size="small",
+                    variant="flat", color="primary",
+                    title=TEXT["send"],
+                    aria_label=TEXT["send"],
+                    click=(ctrl.chat_send, "[chat_input]"),
+                    disabled=("loading || simulating || optimizing || editingModel || chat_busy || !chat_input?.trim()",),
+                )
+
+            with html.Div(classes="gv-panel-bar text-caption text-medium-emphasis"):
+                html.Span("GeoAgent")
+                with html.Button(type="button", classes="gv-pro-info ml-auto",
+                                 raw_attrs=['aria-labelledby="gv-pro-label"']):
+                    with html.Span(id="gv-pro-label"):
+                        html.Span(TEXT["pro_link"] + "\u00a0")
+                        html.Span("GeoAgentPro", classes="text-primary")
+                    with vuetify.VMenu(activator="parent", location="top end", offset=4,
+                                       max_width=360, close_on_content_click=False):
+                        with vuetify.VCard(classes="pa-4 text-body-2", border=True, elevation=2):
+                            html.P(TEXT["pro_tasks"])
+
+
+def render_chat_list():
+    "Conversation picker for the Home chat."
+    with html.Aside(
+        classes="gv-chat-sidebar",
+        raw_attrs=[f'aria-label="{TEXT["chats"]}"'],
+    ):
+        vuetify.VBtn(
+            TEXT["new_chat"], variant="text", color="primary", prepend_icon="mdi-square-edit-outline",
+            disabled=(_chat_locked,),
+            click=new_chat,
+        )
+        with vuetify.VList(density="compact", disabled=(_chat_locked,)):
+            with vuetify.VListItem(
+                v_for="chat in chat_list", key="chat.id",
+                active=("chat.id === chat_id",), color="primary",
+                click=(select_chat, "[chat.id]"),
+            ):
+                vuetify.VListItemTitle("{{ chat.title }}")
+                vuetify.VListItemSubtitle("{{ chat.model }}", title=("chat.path",))

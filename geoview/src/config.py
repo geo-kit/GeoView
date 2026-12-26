@@ -7,11 +7,15 @@ from trame.app import get_server
 from vtkmodules.vtkRenderingCore import vtkRenderer
 import vtkmodules.vtkRenderingOpenGL2  # noqa
 
+from .agent_setup import load_env_file
+
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+if (PROJECT_DIR / "setup.py").is_file():
+    load_env_file(PROJECT_DIR / ".env")
 
 server = get_server(client_type="vue3")
 state, ctrl = server.state, server.controller
-
-jserver = dict(queue=None, results=None)
 
 state.trame__title = "GeoView"
 
@@ -23,7 +27,7 @@ server.cli.add_argument(
 )
 server.cli.add_argument(
     "--agent-provider",
-    choices=("lmstudio", "ollama", "gemini", "openai"),
+    choices=("lmstudio", "ollama", "openai"),
     help="model provider for GeoAgent (prompted when omitted interactively)",
 )
 server.cli.add_argument(
@@ -46,22 +50,15 @@ args = server.cli.parse_args()
 state.vtk_remote = True if args.vtk_remote else False
 agent_enabled = bool(args.agent)
 
-# Language of the GeoAgent chat and of the context block sent with every message.
+# Language of the GeoAgent chat.
 # English unless --ru is passed; the strings themselves live in src/agent_text.py.
 CHAT_LANG = "ru" if args.ru else "en"
 
 # GeoView side of the agent artifact contract. The agent writes requests and results
 # here; app.py passes the path to the agent process, agent_chat.py watches it.
-AGENT_RESULT_DIR = Path(__file__).resolve().parents[2] / ".agent_runtime"
+AGENT_RESULT_DIR = Path(os.environ.get("GEOVIEW_RESULT_DIR") or PROJECT_DIR / ".agent_runtime").resolve()
 
-# Which agent GeoView talks to. One switch, because the two differ in both the
-# checkout to launch and the preamble they expect:
-#   public (default) — GeoAgent, which computes nothing and drives GeoView instead
-#   pro              — an agent that runs JutulDarcy in its own environment
-# GEOVIEW_AGENT_DIR overrides the directory alone, for a checkout named differently.
-AGENT_PROFILE = os.environ.get("GEOVIEW_AGENT_PROFILE", "public").strip().lower()
-AGENT_DIR_NAME = os.environ.get("GEOVIEW_AGENT_DIR", "").strip() or (
-    "GeoAgentPro" if AGENT_PROFILE == "pro" else "GeoAgent")
+AGENT_DIR = (PROJECT_DIR / (os.environ.get("GEOVIEW_AGENT_DIR", "").strip() or "../GeoAgent")).resolve()
 
 renderer = vtkRenderer()
 renderer.SetBackground(1, 1, 1)

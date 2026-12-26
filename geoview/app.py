@@ -1,7 +1,7 @@
 "App layout."
-import multiprocessing
-import os
+from importlib.util import find_spec
 from pathlib import Path
+import os
 import signal
 import subprocess
 import sys
@@ -9,19 +9,14 @@ import sys
 from trame.widgets import html, client, vuetify3 as vuetify
 from trame.ui.vuetify3 import VAppLayout
 
-try:
-    from geocode import Field
-except ModuleNotFoundError:
-    try:
-        sys.path.append('../GeoCode')
-    except:
-        raise ModuleNotFoundError("Module GeoCode is not found.")
+if find_spec("geocode") is None:
+    sys.path.append(str(Path(__file__).resolve().parents[2] / "GeoCode"))
 
-from .src.agent_setup import configure_agent
+from .src.agent_setup import check_agent_directory, configure_agent, load_env_file
 from .src.config import (
-    AGENT_DIR_NAME, AGENT_PROFILE, AGENT_RESULT_DIR, TAB, WIN, args, agent_enabled,
-    server, state, ctrl, jserver)
-from .src.home import render_home, make_empty_grid
+    AGENT_DIR, AGENT_RESULT_DIR, TAB, WIN, CHAT_LANG,
+    args, agent_enabled, server, state, ctrl)
+from .src.home import HOME_STYLE, render_model_loader, make_empty_grid
 from .src.view_3d import render_3d
 from .src.view_2d import render_2d
 from .src.view_1d import render_ts, render_pvt
@@ -29,72 +24,130 @@ from .src.common import reset_camera
 from .src.info import render_info
 from .src.script import render_script
 from .src.help import render_help
-from .src.simulation import simulate
-from .src.agent_chat import render_chat_fab, render_chat_panel, watch_agent_results
+from .src.agent_chat import render_chat_list, render_chat_panel, watch_agent_results
 from .src.optimization import render_optimization
 from .src.detach import render_detach_support
+from .src.artifacts import render_artifacts
 
-TABS = [('Optimization', 'opt'), ('3d view', '3d'), ('2d view', '2d'),
-        ('Timeseries', 'ts'), ('PVT/RP', 'pvt'), ('Info', 'info'), ('Script', 'script')]
+RU = CHAT_LANG == "ru"
+TABS = {
+    "3d": "3D", "2d": "2D", "ts": "1D", "artifacts": "Артефакты" if RU else "Artifacts",
+    "pvt": "PVT/RP", "info": "Сведения" if RU else "Info",
+    "opt": "Оптимизация" if RU else "Optimization", "script": "Скрипт" if RU else "Script",
+}
 DETACHED = f"!!{WIN}"
-WIN_TABS = f"((windows[{WIN}] || {{}}).tabs || [])"
+OPEN = f"({TAB} && {TAB} !== 'home')"
+if not agent_enabled:
+    del TABS["artifacts"]
+WINDOW_TABS = f"({WIN} ? windows[{WIN}]?.tabs || [] : mainTabs)"
+state.viewLabels = TABS
 
 
-def render_tab(label, value, v_if):
-    "Tab that can move to another window."
-    # tag div: Firefox does not drag a <button draggable>
-    with vuetify.VTab(value=value, tag="div", v_if=v_if, raw_attrs=[
-            'draggable="true"', 'tabindex="0"',
-            f'@dragstart="window.gv.dragStart(\'{value}\', $event)"',
-            f'@dragend="window.gv.dragEnd(\'{value}\', $event)"']):
-        html.Span(label)
-        vuetify.VIcon("mdi-open-in-new", size="x-small", classes="ml-1",
-                      raw_attrs=[f'@click.stop="window.gv.open(\'{value}\')"'])
-        vuetify.VTooltip(
-            text="Drag onto another GeoView window to move it there, \
-            or drag below the tab bar or click the icon to open it in a new window.",
-            activator="parent", location="bottom", open_delay=600)
+def icon(name, title, action, **kwargs):
+    vuetify.VBtn(icon="mdi-" + name, title=title, aria_label=title, size="small",
+                 variant="text", click=action, **kwargs)
+
+
+def render_tools():
+    with html.Div(classes="gv-actions gv-tools", v_if="activeTab === 'home'"):
+        for key, label in TABS.items():
+            vuetify.VBtn(label, variant="text", size="small",
+                         click=f"trigger('tab_move', ['{key}'])")
+
+
+def render_strip():
+    with html.Div(classes="gv-strip gv-actions"):
+        icon("arrow-left", "К чату" if RU else "Back to chat", "activeTab = 'home'",
+             classes="gv-back", v_if=f"!{DETACHED} && agentMode")
+        with html.Div(classes="gv-tab-scroll", raw_attrs=['role="tablist"']):
+            with html.Div(v_for=f"tab in {WINDOW_TABS}", key="tab", classes="gv-tab", raw_attrs=[
+                'draggable="true"', ':data-tab="tab"', 'role="tab"', 'tabindex="0"',
+                f':aria-selected="{TAB} === tab"',
+                '@dragstart="window.gv.dragStart(tab, $event)"',
+                f"""@click="trigger('tab_move', [tab, {WIN} || 'main'])" """,
+                f"""@keydown.enter.self="trigger('tab_move', [tab, {WIN} || 'main'])" """,
+            ]):
+                html.Span("{{ viewLabels[tab] || fileLabels[tab] }}", classes="text-truncate",
+                          title=("viewLabels[tab] || fileLabels[tab]",))
+                with html.Button(title="Закрыть" if RU else "Close",
+                                 raw_attrs=["""@click.stop="trigger('tab_close', [tab])" """]):
+                    vuetify.VIcon("mdi-close", size=15)
+        title = "Добавить вкладку" if RU else "Add tab"
+        with vuetify.VBtn(icon=True, variant="text", size="small", title=title, aria_label=title,
+                          v_if=f"Object.keys(viewLabels).some(k => !{WINDOW_TABS}.includes(k))"):
+            vuetify.VIcon("mdi-plus")
+            with vuetify.VMenu(activator="parent", location="bottom end"):
+                with vuetify.VList(density="compact"):
+                    for key, label in TABS.items():
+                        vuetify.VListItem(title=label, v_if=f"!{WINDOW_TABS}.includes('{key}')",
+                                          click=f"trigger('tab_move', ['{key}', {WIN} || 'main'])")
+        icon("arrow-expand", "Развернуть / свернуть" if RU else "Expand / restore",
+             "window.gv.expand()", classes="gv-expand", v_if=f"!{DETACHED} && agentMode")
+        icon("open-in-new", "В отдельное окно" if RU else "Pop out",
+             f"window.gv.open({TAB})", v_if=f"!{DETACHED} || {WINDOW_TABS}.length > 1")
+        icon("dock-window", "Вернуть вкладки" if RU else "Dock tabs",
+             "window.gv.dock()", v_if=DETACHED)
+
+
+def divider(key):
+    html.Div(classes=f"gv-resize gv-resize-{key}", raw_attrs=[
+        'role="separator"', 'aria-orientation="vertical"',
+        f"""@pointerdown.prevent="window.gv.resize($event, '{key}')" """,
+    ])
+
+
+def render_workspace():
+    with html.Div(classes="gv-workspace", raw_attrs=[
+        f""":class="{{ 'gv-loaded': loadedModelPath && !creatingChat, 'gv-popup': {DETACHED}, 'gv-split': {OPEN}, 'gv-solo': !agentMode }}" """,
+    ]):
+        with html.Header(classes="gv-header", v_if=f"!{DETACHED}"):
+            html.Strong("GeoView", classes="gv-brand")
+            vuetify.VBtn("Чаты" if RU else "Chats", variant="text", size="small", classes="mr-1",
+                         title="Показать или скрыть чаты" if RU else "Show or hide chats",
+                         click="window.gv.history()", v_if="agentMode && loadedModelPath && !creatingChat")
+            render_model_loader()
+            icon("theme-light-dark", "Сменить тему" if RU else "Switch theme", ctrl.change_theme)
+            with vuetify.VBtn(icon=True, variant="text", size="small", title="Помощь" if RU else "Help"):
+                vuetify.VIcon("mdi-help-circle-outline")
+                with vuetify.VOverlay(activator="parent", location_strategy="connected"):
+                    render_help()
+        with html.Div(classes="gv-actions gv-notice", v_if="simulating", raw_attrs=['role="status"']):
+            html.Span("{{ simulationStatus }}")
+        with html.Div(classes="gv-actions gv-notice text-error", raw_attrs=['role="alert"'],
+                      v_if="loadedModelPath && !editingModel && !loading && !simulating && "
+                           "(scenario_error || ((loadFailed || simulationFailed) && errMessage))"):
+            html.Span("{{ scenario_error || errMessage }}", classes="mr-auto")
+            icon("close", "Скрыть сообщение" if RU else "Dismiss message",
+                 "scenario_error ? (scenario_error = '') : (loadFailed = simulationFailed = false)")
+        with html.Div(classes="gv-body", v_show="!creatingChat", v_if="loadedModelPath"):
+            with html.Div(classes="gv-history", v_if=f"agentMode && !{DETACHED}"):
+                render_chat_list()
+                divider("history")
+            with html.Div(classes="gv-center", v_if=f"!{DETACHED}"):
+                render_tools()
+                with html.Div(v_if="agentMode", classes="gv-chat-slot"):
+                    render_chat_panel()
+            with html.Section(classes="gv-panel", v_if=OPEN):
+                divider("panel")
+                render_strip()
+                # Keep the VTK canvas mounted while its tab is in this window.
+                with html.Div(v_if=f"{WINDOW_TABS}.includes('3d')",
+                              v_show=f"{TAB} === '3d'", classes="gv-view gv-3d"):
+                    render_3d()
+                for key, render in [
+                    ("2d", render_2d), ("ts", render_ts),
+                    ("pvt", render_pvt), ("info", render_info), ("script", render_script),
+                    ("opt", render_optimization),
+                ]:
+                    with html.Div(v_if=f"{TAB} === '{key}'", classes=f"gv-view gv-{key}"):
+                        render()
+                render_artifacts(TAB)
+
 
 state.theme = 'light'
 state.sideBarColor = "grey-lighten-4"
 state.plotlyTheme = 'plotly'
 state.bgColor = 'white'
-
-
-def _project_root():
-    """Return the directory containing the GeoView and GeoAgent projects."""
-    return Path(__file__).resolve().parents[2]
-
-
-def _agent_root():
-    """Return the agent project directory checked out next to GeoView.
-
-    ``GeoAgent`` by default; ``GEOVIEW_AGENT_PROFILE`` and ``GEOVIEW_AGENT_DIR``
-    select another agent (see src/config.py) without editing code.
-    """
-    return _project_root() / AGENT_DIR_NAME
-
-
-def _load_agent_env():
-    """Fill provider credentials from ``GeoAgent/.env`` so the picker need not ask.
-
-    Reads simple ``KEY=VALUE`` lines (``#`` comments and blanks ignored) and only
-    sets names not already present, so a value exported in the real environment
-    still wins. This is why the OpenAI/other API keys are picked up automatically
-    instead of prompting for them.
-    """
-    env_file = _agent_root() / ".env"
-    if not env_file.exists():
-        return
-    for raw in env_file.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip().removeprefix("export ").strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
 
 
 def _agent_langgraph(agent_dir):
@@ -112,7 +165,7 @@ def _start_agent_process(qualified_model, environment):
     Both are handed to the child so the LangGraph server boots already using the
     selected model (GeoAgent reads ``GEOAGENT_MODEL`` at import).
     """
-    agent_dir = _agent_root()
+    agent_dir = AGENT_DIR
     langgraph_executable = _agent_langgraph(agent_dir)
 
     for path, description in (
@@ -150,13 +203,7 @@ def _start_agent_process(qualified_model, environment):
         env=agent_env,
         start_new_session=os.name != "nt",
     )
-    # Name the agent that actually started: the profile is an environment
-    # variable, so the console is the only place to catch a stale one.
-    print(
-        f"{AGENT_DIR_NAME} LangGraph server started (PID {process.pid}) on "
-        f"http://127.0.0.1:2024 using {qualified_model} "
-        f"[profile={AGENT_PROFILE}, dir={agent_dir}]."
-    )
+    print(f"GeoAgent started (PID {process.pid}) on http://127.0.0.1:2024 using {qualified_model}.")
     return process
 
 
@@ -214,85 +261,25 @@ make_empty_grid()
 reset_camera()
 
 with VAppLayout(server, theme=('theme',)) as layout:
-    style = client.Style("body { background-color: white }")
+    style = client.Style("body { background-color: white }\n" + HOME_STYLE)
     ctrl.update_style = style.update
     with layout.root:
         render_detach_support()
-        with vuetify.VAppBar(app=True, clipped_left=True, density="compact"):
-            vuetify.VToolbarTitle("GeoView")
-            vuetify.VSpacer()
-            with vuetify.VTabs(v_model=('activeTab', 'home'), v_if=f"!{DETACHED}"):
-                vuetify.VTab('Home', value='home')
-                for name, tab in TABS:
-                    render_tab(name, tab, f"!detachedTabs.includes('{tab}')")
-            with vuetify.VTabs(v_if=DETACHED, raw_attrs=[
-                    f':model-value="{TAB}"',
-                    f'@update:model-value="$event !== {TAB} && {WIN_TABS}.includes($event)'
-                    f' && trigger(\'win_select\', [{WIN}, $event])"']):
-                for name, tab in TABS:
-                    render_tab(name, tab, f"{WIN_TABS}.includes('{tab}')")
-            with vuetify.VBtn(icon=True, v_if=DETACHED,
-                              raw_attrs=['@click="window.gv.dock()"']):
-                vuetify.VIcon("mdi-dock-window")
-                vuetify.VTooltip(text="Return all tabs to the main window",
-                                 activator="parent", location="bottom")
-            vuetify.VSpacer()
-
-            with vuetify.VBtn(icon=True, click=ctrl.change_theme):
-                vuetify.VIcon("mdi-lightbulb-multiple-outline")
-                vuetify.VTooltip(
-                    text='Switch between light and dark theme',
-                    activator="parent",
-                    location="bottom")
-            with vuetify.VBtn(icon=True):
-                vuetify.VTooltip(
-                    text='Help page',
-                    activator="parent",
-                    location="bottom")
-                vuetify.VIcon("mdi-help-circle-outline")
-                with vuetify.VOverlay(activator="parent",
-                    location_strategy="connected"):
-                    render_help()
-
         with vuetify.VMain():
-            with html.Div(v_if=f"{TAB} === 'home'", classes="fill-height"):
-                render_home()
-                render_chat_fab()
-                render_chat_panel()
-            with html.Div(v_if=f"{TAB} === '3d'", classes="fill-height"):
-                render_3d()
-            with html.Div(v_if=f"{TAB} === '2d'", classes="fill-height"):
-                render_2d()
-            with html.Div(v_if=f"{TAB} === 'ts'", classes="fill-height"):
-                render_ts()
-            with html.Div(v_if=f"{TAB} === 'pvt'", classes="fill-height"):
-                render_pvt()
-            with html.Div(v_if=f"{TAB} === 'info'"):
-                render_info()
-            with html.Div(v_if=f"{TAB} === 'script'"):
-                render_script()
-            with html.Div(v_if=f"{TAB} === 'opt'", classes="fill-height"):
-                render_optimization()
+            render_workspace()
 
 
 def server_start():
     # Select the GeoAgent provider/model *before* anything is launched, so the
     # LangGraph server later comes up already using that choice. Pull provider
     # credentials from GeoAgent/.env first so known API keys aren't prompted for.
-    if agent_enabled:
-        _load_agent_env()
     try:
+        if agent_enabled:
+            check_agent_directory(AGENT_DIR)
+            load_env_file(AGENT_DIR / ".env")
         agent_launch = configure_agent(args) if agent_enabled else None
     except RuntimeError as error:
         raise SystemExit(f"GeoAgent setup failed: {error}") from None
-
-    manager = multiprocessing.Manager()
-    jserver['queue'] = manager.Queue()
-    jserver['results'] = manager.dict()
-    process = multiprocessing.Process(target=simulate,
-                                      args=[jserver['queue'], jserver['results']])
-    process.daemon = True
-    process.start()
 
     agent_process = None
     try:
@@ -303,12 +290,6 @@ def server_start():
         server.start(timeout=0 if agent_enabled else 100)
     finally:
         _stop_agent_process(agent_process)
-        jserver['queue'].put(None)
-        process.join(timeout=5)
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=5)
-        manager.shutdown()
 
 
 if __name__ == "__main__":

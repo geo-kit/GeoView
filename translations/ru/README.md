@@ -97,7 +97,7 @@ your-workspace/
 └── GeoAgent/
 ```
 
-git clone https://github.com/geo-kit/GeoAgent.git
+git clone --branch feature/workflow-only https://github.com/geo-kit/GeoAgent.git
 
 Если вы установили GeoView как пакет, поместите его куда угодно и перейдите к шагу 5.
 
@@ -105,24 +105,27 @@ git clone https://github.com/geo-kit/GeoAgent.git
 
 uv venv && uv pip install -e .
 
-Это создаст файл `.venv`, из которого GeoView будет запускать агент.
+GeoView запускает агента из созданного окружения `.venv`.
 
-**3. Добавьте свой API-ключ.** Скопируйте файл `.env.example` в файл `.env` и укажите ключ для используемого вами провайдера,
-по одному на строку:
-
-```
-OPENAI_API_KEY=sk-...
-```
-
-GeoView считывает этот файл при запуске и передает значение только процессу агента.
+**3. Настройте языковую модель.** Для LM Studio и Ollama запустите локальный сервер с моделью,
+которая поддерживает структурированные ответы JSON Schema и вызов инструментов.
+Для OpenAI укажите `OPENAI_API_KEY` в переменных среды или в `GeoAgent/.env`.
+Не добавляйте файл с ключами в Git.
 
 **4. Запустите GeoView с параметром `--agent`:**
 
-geoview --agent --agent-provider openai --agent-model gpt-5-mini
+    geoview --agent
 
-Кнопка чата появится на вкладке «Главная». Спросите о текущей открытой модели (сетка, скважины,
-фазы, есть ли результаты) или попросите агента найти и открыть модель, запустить моделирование,
-или заполнить форму оптимизации.
+Если провайдер и модель ещё не настроены, GeoView предложит их выбрать. Чтобы использовать
+одни и те же настройки, укажите `GEOVIEW_AGENT_PROVIDER` и `GEOVIEW_AGENT_MODEL` в `.env` агента.
+Приоритет настроек от высшего к низшему — флаги запуска, переменные среды,
+`GeoView/.env` при запуске из исходников и `GeoAgent/.env`.
+
+Загрузите модель и задайте вопрос о сетке или скважинах. Попросите агента рассчитать
+модель по исходному расписанию или нажмите «Рассчитать». Для сравнения вариантов откройте
+«Артефакты», создайте сценарий и отредактируйте копию исходных файлов. Результаты
+появятся в 3D и в файле `wells.csv`, если в модели есть данные по скважинам.
+Публичный GeoAgent также поддерживает прогноз и оптимизацию с подтверждением параметров.
 
 **5. Только для установки пакетов — укажите GeoView путь к папке с загруженными файлами.** Упакованный GeoView находится в
 `site-packages` и не имеет доступа к соседним каталогам, укажите абсолютный путь один раз:
@@ -141,7 +144,8 @@ geoview --agent --agent-provider openai --agent-model gpt-5-mini
 выполнен в этом каталоге, или `GEOVIEW_AGENT_DIR` указывает в другое место.
 
 
-Вам **не** нужно устанавливать параметр `GEOVIEW_RESULT_DIR`. GeoView передает его дальше.
+GeoView хранит переписки, сценарии и результаты в `.agent_runtime`. Чтобы выбрать другую
+папку, укажите путь с правом записи в `GEOVIEW_RESULT_DIR`.
 
 ## Параметры запуска
 
@@ -155,27 +159,23 @@ geoview --agent --agent-provider openai --agent-model gpt-5-mini
 
 ## Выбор модели чата
 
-При запуске с флагом --agent GeoView запрашивает поставщика и модель LLM.
-Доступные варианты: LM Studio, Ollama и OpenAI.
+При запуске с `--agent` GeoView запросит недостающие настройки LLM.
+Поддерживаются LM Studio, Ollama и OpenAI.
 
-Для неинтерактивного запуска укажите оба значения явно:
+Чтобы использовать уже установленную модель Ollama, передайте её имя из `ollama list`:
 
-```powershell
-python -m geoview.app --agent `
-
---agent-provider ollama `
-
---agent-model qwen2.5:7b
+```console
+python -m geoview.app --server --agent --agent-provider ollama --agent-model MODEL_ID
 ```
 
-Используйте `--agent-base-url` для указания нестандартной локальной или совместимой с OpenAI конечной точки:
+Для LM Studio укажите идентификатор модели из LM Studio. Если сервер работает
+по другому адресу, передайте `--agent-base-url`:
 
-```powershell
-python -m geoview.app --agent `
---agent-provider lmstudio `
---agent-base-url http://127.0.0.1:1234/v1 `
---agent-model some-model-id
+```console
+python -m geoview.app --server --agent --agent-provider lmstudio --agent-model MODEL_ID --agent-base-url http://127.0.0.1:1234/v1
 ```
+
+Откройте http://localhost:8080/ и выберите пластовую модель на главной.
 
 Соответствующие переменные среды: `GEOVIEW_AGENT_PROVIDER`,
 `GEOVIEW_AGENT_MODEL` и `GEOVIEW_AGENT_BASE_URL`.

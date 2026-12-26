@@ -5,7 +5,7 @@ import plotly.express as px
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 
-from trame.widgets import trame, html, plotly, vuetify3 as vuetify
+from trame.widgets import trame, plotly, vuetify3 as vuetify
 
 from .config import state, ctrl, FIELD
 
@@ -108,8 +108,8 @@ def add_line_to_plot():
         avr = cells == 'Average'
         if np.any(avr):
             ids = np.where(avr)[0]
-            data = data.mean(axis=tuple(ids+1))
-        icells = cells[~avr].astype(int)
+            data = np.nanmean(data, axis=tuple(ids+1))
+        icells = cells[~avr].astype(int) - 1
         if len(icells) > 0:
             data = data[:, *icells]
         dates = [t.strftime('%Y-%m-%d') for t in FIELD['dates']]
@@ -164,6 +164,8 @@ def update_ts_plot(figure_size_1d, **kwargs):
     bounds = figure_size_1d.get("size", {})
     width = bounds.get("width", 300)
     height = bounds.get("height", 100)
+    if min(height, width) < 10:
+        return
     if PLOTS['plot_ts'] is None:
         PLOTS['plot_ts'] = make_subplots(specs=[[{"secondary_y": True}]])
         PLOTS['plot_ts'].update_layout(
@@ -270,13 +272,13 @@ def plot_table(tableToShow, tableXAxis, domainToShow, height, width):
 
     return fig
 
-@state.change("figure_size_1d", "tableToShow", "tableXAxis", "domainToShow")
-def update_pvt_plot(figure_size_1d, tableToShow, tableXAxis, domainToShow, **kwargs):
+@state.change("figure_size_pvt", "tableToShow", "tableXAxis", "domainToShow")
+def update_pvt_plot(figure_size_pvt, tableToShow, tableXAxis, domainToShow, **kwargs):
     "Update pvt plot."
     _ = kwargs
-    if figure_size_1d is None:
+    if figure_size_pvt is None:
         return
-    bounds = figure_size_1d.get("size", {})
+    bounds = figure_size_pvt.get("size", {})
     width = bounds.get("width", 300)
     height = bounds.get("height", 100)
     PLOTS['plot_pvt'] = plot_table(tableToShow, tableXAxis, domainToShow, height, width)
@@ -308,12 +310,14 @@ def render_ts():
         with vuetify.VRow(classes='pa-0 ma-0'):
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     v_model=("data1dToShow",),
                     items=("data1d", ),
                     label="Select data"
                     )
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     disabled=("wellData",),
                     v_model=("i_cell",),
                     items=("i_cells", ),
@@ -321,6 +325,7 @@ def render_ts():
                     )
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     disabled=("wellData",),
                     v_model=("j_cell",),
                     items=("j_cells", ),
@@ -328,6 +333,7 @@ def render_ts():
                     )
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     disabled=("wellData",),
                     v_model=("k_cell",),
                     items=("k_cells", ),
@@ -335,6 +341,7 @@ def render_ts():
                     )
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     disabled=("gridData",),
                     v_model=("wellNameToShow",),
                     items=("wellnames", ),
@@ -371,21 +378,16 @@ def render_ts():
                         activator="parent",
                         location="bottom")
 
-        with vuetify.VRow(style="width: 100%; height: 75vh", classes='pa-0 ma-0'):
+            with vuetify.VCol(classes='pa-0 ma-0', style='flex-grow: 0'):
+                vuetify.VBtn("Export", classes="mt-2",
+                             click="utils.download('data.csv', trigger('export_ts_plot'), 'text/csv')",
+                             disabled=('max_timestep == 0',))
+
+        with vuetify.VRow(classes='gv-chart pa-0 ma-0'):
             with vuetify.VCol(classes='pa-0'):
                 with trame.SizeObserver("figure_size_1d"):
                     ctrl.update_ts_plot = plotly.Figure(**CHART_STYLE).update
                     update_ts_plot(state.figure_size_1d)
-
-    with html.Div(style='position: fixed; bottom: 3px; right: 0;'):
-        with vuetify.VBtn("Export",
-            click="utils.download('data.csv', trigger('export_ts_plot'), 'text/csv')",
-            color=("max_timestep == 0 ? '' : '#51b03c'",),
-            disabled=('max_timestep == 0',)):
-            vuetify.VTooltip(
-                text='Export plot data to a CSV file',
-                activator="parent",
-                location="left")
 
 def render_pvt():
     "PVT page layout."
@@ -393,12 +395,14 @@ def render_pvt():
         with vuetify.VRow(classes='pa-0 ma-0'):
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     v_model=("tableToShow",),
                     items=("tables", ),
                     label="Select data"
                     )
             with vuetify.VCol(classes='pa-0 ma-0'):
                 vuetify.VSelect(
+                    density="compact", hide_details=True,
                     v_model=("tableXAxis",),
                     items=("domains", ),
                     label="Select x-axis",
@@ -425,8 +429,8 @@ def render_pvt():
                             type="number",
                             variant="outlined",
                             hide_details=True)
-        with vuetify.VRow(style="width: 100%; height: 75vh", classes='pa-0 ma-0'):
+        with vuetify.VRow(classes='gv-chart pa-0 ma-0'):
             with vuetify.VCol(classes='pa-0'):
-                with trame.SizeObserver("figure_size_1d"):
+                with trame.SizeObserver("figure_size_pvt"):
                     ctrl.update_pvt_plot = plotly.Figure(**CHART_STYLE).update
-                    update_pvt_plot(state.figure_size_1d, None, None, None)
+                    update_pvt_plot(state.figure_size_pvt, None, None, None)

@@ -21,13 +21,6 @@ PROVIDERS = {
         "base_env": ("OLLAMA_BASE_URL", "OLLAMA_HOST"),
         "key_env": (),
     },
-    "gemini": {
-        "label": "Google Gemini API",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "models_path": "/models",
-        "base_env": (),
-        "key_env": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
-    },
     "openai": {
         "label": "OpenAI API",
         "base_url": "https://api.openai.com/v1",
@@ -40,6 +33,33 @@ PROVIDERS = {
 
 def _first(environment, names):
     return next((environment[name] for name in names if environment.get(name)), None)
+
+
+def check_agent_directory(directory):
+    """Check the public graph before loading the checkout's settings or starting it."""
+    try:
+        config = json.loads((directory / "langgraph.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Cannot read GeoAgent configuration in {directory}: {error}") from error
+    graphs = config.get("graphs") if isinstance(config, dict) else None
+    if not isinstance(graphs, dict) or set(graphs) != {"GeoAgent"}:
+        raise RuntimeError("Set GEOVIEW_AGENT_DIR to the public GeoAgent checkout.")
+
+
+def load_env_file(path):
+    """Read local defaults while keeping values already set in the shell."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        key = key.removeprefix("export ").strip()
+        if separator and key:
+            os.environ.setdefault(key, value.strip().strip('"').strip("'"))
 
 
 def _choose(title, options, input_fn=input):
@@ -64,8 +84,6 @@ def _list_models(provider, base_url, api_key, opener=urllib.request.urlopen):
     headers = {"Accept": "application/json"}
     if provider == "openai":
         headers["Authorization"] = f"Bearer {api_key}"
-    elif provider == "gemini":
-        headers["x-goog-api-key"] = api_key
 
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}{spec['models_path']}", headers=headers
@@ -80,14 +98,8 @@ def _list_models(provider, base_url, api_key, opener=urllib.request.urlopen):
 
     if provider in ("lmstudio", "openai"):
         models = [item.get("id") for item in payload.get("data", [])]
-    elif provider == "ollama":
-        models = [item.get("name") for item in payload.get("models", [])]
     else:
-        models = [
-            item.get("name", "").removeprefix("models/")
-            for item in payload.get("models", [])
-            if "generateContent" in item.get("supportedGenerationMethods", [])
-        ]
+        models = [item.get("name") for item in payload.get("models", [])]
     return sorted({model for model in models if model})
 
 
