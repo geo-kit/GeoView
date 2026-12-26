@@ -31,7 +31,7 @@ Lightweight. Modern. Open source.
 |---|---|---|
 | Python >=3.13 | everything |  |
 | `git` on `PATH` | everything | GeoCode and GeoRead are installed from GitHub, not from PyPI |
-| [Julia](https://julialang.org/downloads/) | reservoir simulation | only for the **Simulate** and **Optimize** buttons |
+| [Julia](https://julialang.org/downloads/) | reservoir calculations | simulation, forecasts and optimization |
 | [uv](https://docs.astral.sh/uv/) | the AI chat | GeoAgent runs in its own virtual environment, see [Enabling the chat](#enabling-the-chat-geoagent) |
 
 ## Installation as a package
@@ -92,7 +92,7 @@ your-workspace/
 └── GeoAgent/
 ```
 
-	git clone --branch feature/workflow-only https://github.com/geo-kit/GeoAgent.git
+	git clone https://github.com/geo-kit/GeoAgent.git
 
 If you installed GeoView as a package, put it wherever you like and see step 5.
 
@@ -100,7 +100,9 @@ If you installed GeoView as a package, put it wherever you like and see step 5.
 
 	uv venv && uv pip install -e .
 
-This creates the `.venv` that GeoView launches the agent from.
+This creates the `.venv` that GeoView launches the agent from. Update GeoAgent and GeoView
+together. Forecasts and optimization require Julia and the agent's `jutuldarcy` dependencies.
+For optimization, also initialize GeoCode's Julia project as described above.
 
 **3. Configure your language model.** For LM Studio or Ollama, start a local server with a model
 that supports JSON Schema structured output and tool calls. For OpenAI, set `OPENAI_API_KEY`
@@ -118,7 +120,12 @@ for source installations and `GeoAgent/.env`.
 Load a reservoir model and ask about its grid or wells. Ask the agent to run the original
 schedule or click Simulate. To compare schedules, open Artifacts, create a scenario and
 edit its copy of the inputs. Inspect results in 3D and open `wells.csv` for well data
-when available. GeoAgent also supports forecasts and optimization with parameter approval.
+when available.
+
+With an ECLIPSE `.DATA` model open, ask for a forecast or an optimization in the same chat.
+GeoAgent selects the workflow automatically. Review the proposed settings and confirm the
+run. Forecast results appear in GeoView. Optimization recommendations appear in the chat
+and leave the original well controls unchanged.
 
 **5. Package installs only — point GeoView at the checkout.** A packaged GeoView lives in
 `site-packages` and has no sibling directory to look in, so give it the absolute path once:
