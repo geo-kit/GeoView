@@ -26,7 +26,9 @@ setup(
         "plotly",
         "vtk>=9.4",
         "pywebview>=3.4",
-        "langgraph-sdk"
+        "langgraph-sdk",
+        "openpyxl",
+        "xlrd",
     ],
     entry_points={
     'console_scripts': [

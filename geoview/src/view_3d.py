@@ -86,9 +86,8 @@ def update_field(activeField, **kwargs):
 
     comp, _ = activeField.lower().split('_')
     activeStep = int(state.activeStep) if state.activeStep else 0
-    if comp == 'states':
-        state.stateDate = FIELD['dates'][activeStep].strftime('%Y-%m-%d')
-    else:
+    state.stateDate = FIELD['dates'][activeStep].strftime('%Y-%m-%d')
+    if comp != 'states':
         state.need_time_slider = False
 
     mapper = FIELD[actor_names.main].GetMapper()
@@ -113,7 +112,9 @@ def update_active_step(activeStep, **kwargs):
     if activeField is None:
         return
 
-    activeStep = int(activeStep) if activeStep else 0
+    activeStep = min(max(int(activeStep or 0), 0), state.max_timestep)
+    state.activeStep = activeStep
+    state.stateDate = FIELD['dates'][activeStep].strftime('%Y-%m-%d')
 
     if state.vtk_remote:
         rw_style._AnnotatePick(rw_style.currentId, update=True)
@@ -124,8 +125,6 @@ def update_active_step(activeStep, **kwargs):
         return
 
     set_active_scalars(update_range=False)
-
-    state.stateDate = FIELD['dates'][activeStep].strftime('%Y-%m-%d')
 
     vtk_grid = FIELD['grid']
 
@@ -175,15 +174,17 @@ def update_wells_status(activeStep):
 def update_date(stateDate, **kwargs):
     "Synchronize date and activeStep."
     _ = kwargs
-    if stateDate is None:
+    if 'dates' not in FIELD:
         return
-    if 'dates' in FIELD:
-        stateDate = pd.to_datetime(stateDate)
-        if FIELD['dates'][-1] < stateDate:
-            i = state.max_timestep
-        else:
-            i = np.argmax(FIELD['dates'] >= stateDate)
-        state.activeStep = int(i)
+    dates = FIELD['dates']
+    step = int(state.activeStep or 0)
+    if stateDate == dates[step].strftime('%Y-%m-%d'):
+        return
+    date = pd.to_datetime(stateDate, errors="coerce")
+    if not pd.isna(date):
+        step = min(int(dates.searchsorted(date)), state.max_timestep)
+        state.activeStep = step
+    state.stateDate = dates[step].strftime('%Y-%m-%d')
 
 @state.change("colormap")
 def update_cmap(colormap, **kwargs):
@@ -432,57 +433,12 @@ def render_3d():
                 ctrl.view_update.add(view.update)
                 ctrl.view_reset_camera.add(view.reset_camera)
 
-    with html.Div(style='position: fixed; width: 80%; bottom: 0; left: 10%;'):
-        with vuetify.VTextField(
-              v_model=("stateDate",),
-              label="Select a date",
-              hide_details=True,
-              density='compact',
-              type="date"):
-            with vuetify.Template(v_slot_append=True,
-                properties=[("v_slot_append", "v-slot:append")],):
-                with vuetify.VSlider(
-                    min=0,
-                    max=("max_timestep",),
-                    step=1,
-                    v_model=('activeStep',),
-                    label="Timestep",
-                    hide_details=True,
-                    style='width: 50vw'
-                    ):
-                    with vuetify.Template(v_slot_append=True,
-                        properties=[("v_slot_append", "v-slot:append")],):
-                        vuetify.VNumberInput(
-                            v_model="activeStep",
-                            density="compact",
-                            style="width: 100px",
-                            control_variant="stacked",
-                            min=0,
-                            max=("max_timestep",),
-                            variant="outlined",
-                            bg_color=('bgColor',),
-                            hide_details=True)
-                with vuetify.VBtn(icon=True,
-                                  flat=True,
-                                  click=ctrl.startAnimation):
-                    vuetify.VIcon(children=["{{ anim_running ? 'mdi-stop' : 'mdi-play' }}"])
-                    vuetify.VTooltip(text='Start animation',
-                                     activator="parent",
-                                     location="top")
-                with vuetify.VBtn(icon=True,
-                                  flat=True,
-                                  click=ctrl.changeSpeed):
-                    vuetify.VIcon(
-                        children=["{{anim_speed == 0.5 ? 'mdi-speedometer-medium': anim_speed == 1 ? 'mdi-speedometer-slow' : 'mdi-speedometer'}}"]
-                    )
-                    vuetify.VTooltip(text='Change animation speed',
-                                     activator="parent",
-                                     location="top")
+    render_timeline()
 
     with vuetify.VCard(
         color=('sideBarColor',),
         flat=True,
-        style='position: fixed; left: 0; top: calc(50% + 48px); transform: translateY(calc(0px - 50% - 24px));'):
+        classes="gv-view-tools"):
         with vuetify.VContainer(fluid=True,
             style='align-items: start; justify-content: left;',
             classes='pa-0 ma-0'):
@@ -647,3 +603,32 @@ def render_3d():
                             activator="parent",
                             location="end")
                         vuetify.VIcon("mdi-fit-to-page-outline")
+
+
+def render_timeline():
+    with html.Div(classes="gv-view-timeline"):
+        vuetify.VTextField(
+            v_model=("stateDate",), label="Date", hide_details=True,
+            density="compact", variant="outlined", type="date",
+        )
+        vuetify.VSlider(
+            min=0, max=("max_timestep",), step=1, v_model=("activeStep",),
+            aria_label="Timestep", hide_details=True, density="compact",
+        )
+        vuetify.VNumberInput(
+            v_model="activeStep", label="Step", density="compact",
+            control_variant="stacked", min=0, max=("max_timestep",),
+            variant="outlined", hide_details=True,
+        )
+        vuetify.VBtn(
+            icon=("anim_running ? 'mdi-stop' : 'mdi-play'",),
+            title=("anim_running ? 'Stop animation' : 'Start animation'",),
+            aria_label=("anim_running ? 'Stop animation' : 'Start animation'",),
+            size="small", variant="text", click=ctrl.startAnimation,
+        )
+        vuetify.VBtn(
+            icon=("anim_speed == 0.5 ? 'mdi-speedometer-medium' : "
+                  "anim_speed == 1 ? 'mdi-speedometer-slow' : 'mdi-speedometer'",),
+            title="Change animation speed", aria_label="Change animation speed",
+            size="small", variant="text", click=ctrl.changeSpeed,
+        )

@@ -9,3 +9,5 @@ plotly
 vtk>=9.4
 pywebview>=3.4
 langgraph-sdk
+openpyxl
+xlrd

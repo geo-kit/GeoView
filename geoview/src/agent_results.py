@@ -1,4 +1,4 @@
-"""Validation helpers for local artifacts published by the pro agent."""
+"""Validation helpers for local artifacts published by GeoAgent."""
 
 from __future__ import annotations
 

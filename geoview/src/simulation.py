@@ -1,10 +1,7 @@
-"""JutulDarcy simulation pipeline.
-
-The worker process pulls (task_id, path) tasks from a queue, runs the Julia
-driver via execute_julia_simulate and loads its on-disk output through
-georead.jutul.load.
-"""
+"""JutulDarcy simulation and conversion to GeoView field data."""
 import os
+from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
@@ -53,32 +50,44 @@ def jutul_results_to_field(jr, output):
     output["dates"] = jr.dates
 
 
-def _simulate_subprocess(path, results, *, timeout_s):
-    "Run the Julia driver and load its on-disk output."
-    from geocode.field.utils.misc import execute_julia_simulate
+def read_simulation(case_dir):
     from georead.jutul import load as jutul_load
 
-    case_dir = execute_julia_simulate(path, timeout_s=timeout_s)
+    results = {}
     jutul_results_to_field(jutul_load(case_dir), results)
-    results["result_dir"] = str(case_dir)
+    return results
 
 
-def simulate(queue, results, timeout=1):
-    """Simulation pipeline.
+def simulation_progress(directory):
+    """Read the latest reported step without scanning the whole Julia log."""
+    try:
+        with (directory / "julia.log").open("rb") as log:
+            log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+            tail = log.read()
+    except OSError:
+        return ""
+    steps = re.findall(rb"Solving step (\d+/\d+)", tail)
+    if steps:
+        return steps[-1].decode()
+    # The driver buffers its log while Julia is compiling or solving the first steps.
+    return "running" if (directory / "jutul_state").is_dir() or b"Simulating " in tail else ""
 
-    Environment toggle:
-        JUTUL_TIMEOUT_S -> per-run timeout in seconds, default unlimited
-    """
-    _ = timeout
-    while True:
-        task_id, path = queue.get()
-        try:
-            timeout_env = os.environ.get("JUTUL_TIMEOUT_S")
-            _simulate_subprocess(
-                path, results,
-                timeout_s=int(timeout_env) if timeout_env else None,
-            )
-            results['status'] = None
-        except Exception as err:  # pylint: disable=broad-except
-            results['status'] = str(err)
-        results[task_id] = None
+
+def simulate(path, directory):
+    from geocode.field.utils.misc import execute_julia_simulate
+
+    timeout = os.environ.get("JUTUL_TIMEOUT_S")
+    try:
+        case_dir = execute_julia_simulate(path, result_dir=directory, timeout_s=int(timeout) if timeout else None)
+    except RuntimeError as err:
+        log = (directory or Path(path).parent / "result") / "julia.log"
+        if log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if "ERROR:" in line:
+                        raise RuntimeError(f"{line.strip()[:400]} ({log})") from err
+        raise
+    results = read_simulation(case_dir)
+    if directory and not results["welldata"].empty:
+        results["welldata"].to_csv(directory / "wells.csv", index=False)
+    return str(case_dir), results

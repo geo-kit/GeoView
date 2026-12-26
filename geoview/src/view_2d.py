@@ -7,6 +7,7 @@ from trame.widgets import html, trame, vuetify3 as vuetify, plotly
 from geocode.field.utils.plot_utils import get_slice_trisurf
 from geocode.field import States
 
+from .view_3d import render_timeline
 from .config import state, ctrl, FIELD
 
 
@@ -140,7 +141,7 @@ def create_slice(component, att, i, j, k, t, range_x, range_y,
                 'camera': dict(
                 up=dict(x=0, y=0, z=1),
                 center=dict(x=0, y=0, z=0),
-                eye=dict(x=0, y=0, z=1.5)),
+                eye=dict(x=0, y=0, z=1.5 * max(1, height / max(width - 110, 1)))),
                 'dragmode': 'zoom',
             },
             margin={'t': 0, 'r': 110, 'l': 0, 'b': 0},
@@ -149,7 +150,7 @@ def create_slice(component, att, i, j, k, t, range_x, range_y,
     PLOT_2D['fig'] = fig
     return fig
 
-@state.change("figure_size", "activeSlice",
+@state.change("figure_size", "activeSlice", "modelID",
               "activeField", "activeStep",
               "xslice", "yslice", "zslice", "colormap")
 def update_slices(figure_size, activeSlice,
@@ -160,7 +161,9 @@ def update_slices(figure_size, activeSlice,
         return
     if figure_size is None:
         return
-    activeStep = int(activeStep)
+    if not all((xslice, yslice, zslice)):
+        return
+    activeStep = min(max(int(activeStep or 0), 0), state.max_timestep)
     grid = FIELD['model'].grid
     bounding_box = grid.bounding_box
     bounds = figure_size.get("size", {})
@@ -225,15 +228,15 @@ def update_slices(figure_size, activeSlice,
 
 def render_2d():
     "2D view layout."
-    with vuetify.VContainer(fluid=True, classes="pa-0 ma-0"):
-        with vuetify.VRow(style="width:100%; height: calc(100vh - 48px)",
+    with vuetify.VContainer(fluid=True, classes="pa-0 ma-0 fill-height"):
+        with vuetify.VRow(style="width:100%; height: 100%",
             classes='pl-0 pr-0 pb-0 ma-0'):
             with vuetify.VCol(classes='pa-0 ma-0'):
                 with trame.SizeObserver("figure_size"):
                     ctrl.update_slice = plotly.Figure(**CHART_STYLE_2D).update
                     PLOT_2D['fig'] = go.Figure()
 
-    with html.Div(style='position: fixed; width: 100%; top: 48px;'):
+    with html.Div(style='position: absolute; width: 100%; top: 0;'):
         with vuetify.VSlider(
             v_if="activeSlice === 'i'",
             min=1,
@@ -301,57 +304,12 @@ def render_2d():
                     bg_color=('bgColor',),
                     hide_details=True)
 
-    with html.Div(style='position: fixed; width: 80%; bottom: 0; left: 10%;'):
-        with vuetify.VTextField(
-              v_model=("stateDate",),
-              label="Select a date",
-              hide_details=True,
-              density='compact',
-              type="date"):
-            with vuetify.Template(v_slot_append=True,
-                properties=[("v_slot_append", "v-slot:append")],):
-                with vuetify.VSlider(
-                    min=0,
-                    max=("max_timestep",),
-                    step=1,
-                    v_model=('activeStep',),
-                    label="Timestep",
-                    hide_details=True,
-                    style='width: 50vw'
-                    ):
-                    with vuetify.Template(v_slot_append=True,
-                        properties=[("v_slot_append", "v-slot:append")],):
-                        vuetify.VNumberInput(
-                            v_model="activeStep",
-                            density="compact",
-                            style="width: 100px",
-                            control_variant="stacked",
-                            min=0,
-                            max=("max_timestep",),
-                            variant="outlined",
-                            bg_color=('bgColor',),
-                            hide_details=True)
-                with vuetify.VBtn(icon=True,
-                                  flat=True,
-                                  click=ctrl.startAnimation):
-                    vuetify.VIcon(children=["{{ anim_running ? 'mdi-stop' : 'mdi-play' }}"])
-                    vuetify.VTooltip(text='Start animation',
-                                     activator="parent",
-                                     location="top")
-                with vuetify.VBtn(icon=True,
-                                  flat=True,
-                                  click=ctrl.changeSpeed):
-                    vuetify.VIcon(
-                        children=["{{anim_speed == 0.5 ? 'mdi-speedometer-medium': anim_speed == 1 ? 'mdi-speedometer-slow' : 'mdi-speedometer'}}"]
-                    )
-                    vuetify.VTooltip(text='Change animation speed',
-                                     activator="parent",
-                                     location="top")
+    render_timeline()
 
     with vuetify.VCard(
         color=('sideBarColor',),
         flat=True,
-        style='position: fixed; left: 0; top: calc(50% + 48px); transform: translateY(calc(0px - 50% - 24px));'):
+        classes="gv-view-tools"):
         with vuetify.VContainer(fluid=True,
             style='align-items: start; justify-content: left;',
             classes='pa-0 ma-0'):

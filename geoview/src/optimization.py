@@ -1,6 +1,7 @@
 "Forecast BHP optimization page."
 import os
 import json
+import math
 import asyncio
 import time
 from pathlib import Path
@@ -9,12 +10,12 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from trame.widgets import trame, plotly, vuetify3 as vuetify
+from trame.widgets import html, trame, plotly, vuetify3 as vuetify
 from trame.app import asynchronous
 
 from geocode.field.utils.misc import execute_julia_optimize
 
-from .config import state, ctrl
+from .config import CHAT_LANG, state, ctrl
 from .view_1d import CHART_STYLE
 
 # Only max iterations defaults to Jutul's unit_box_bfgs default; the user must
@@ -35,24 +36,23 @@ def _valid_opt_values(values):
     if len(values) != len(OPT_FIELDS) or any(value in (None, "") for value in values):
         return False
     try:
-        data = dict(zip(OPT_FIELDS, values))
+        data = dict(zip(OPT_FIELDS, map(float, values)))
+        if not all(map(math.isfinite, data.values())):
+            return False
         for field in (
             "opt_discount_rate", "opt_bhp_prod_min", "opt_bhp_prod_max",
             "opt_bhp_inj_min", "opt_bhp_inj_max",
         ):
-            if float(data[field]) <= 0:
+            if data[field] <= 0:
                 return False
         for field in ("opt_months", "opt_max_iterations"):
-            value = float(data[field])
+            value = data[field]
             if value <= 0 or not value.is_integer():
                 return False
-        prod_min = float(data["opt_bhp_prod_min"])
-        prod_max = float(data["opt_bhp_prod_max"])
-        inj_min = float(data["opt_bhp_inj_min"])
-        inj_max = float(data["opt_bhp_inj_max"])
     except (TypeError, ValueError):
         return False
-    return prod_min < prod_max and inj_min < inj_max
+    return (data["opt_bhp_prod_min"] < data["opt_bhp_prod_max"]
+            and data["opt_bhp_inj_min"] < data["opt_bhp_inj_max"])
 
 
 @state.change(*OPT_FIELDS)
@@ -65,7 +65,6 @@ def _validate_opt_form(**kwargs):
 state.optimizing = False
 state.optimizationFailed = False
 state.optResultReady = False
-state.initScreen = True
 state.opt_errMessage = ""
 state.opt_base_npv = 0.0
 state.opt_opt_npv = 0.0
@@ -145,7 +144,7 @@ def _build_figure(df):
         template=state.plotlyTheme,
         showlegend=True,
         margin={"t": 30, "r": 10, "l": 80, "b": 30},
-        legend={"x": 1.01},
+        legend={"orientation": "h", "y": 1.02, "yanchor": "bottom"},
     )
     fig.update_xaxes(title_text="Date")
     fig.update_yaxes(title_text="Rate, m3/day")
@@ -155,8 +154,13 @@ def _build_figure(df):
 @asynchronous.task
 async def optimize_async():
     "Run the forecast BHP optimization driver and plot the result."
+    from . import agent_chat
+    from .home import check_inputs
+
+    if (state.loading or state.editingModel or state.optimizing or state.simulating
+            or state.chat_busy or state.pending_approval):
+        return
     with state:
-        state.initScreen = False
         state.optimizing = True
         state.optimizationFailed = False
         state.optResultReady = False
@@ -165,7 +169,8 @@ async def optimize_async():
     try:
         if state.loadedModelPath is None:
             raise ValueError("Model is not loaded.")
-        if not state.opt_form_complete:
+        inputs = {key: getattr(state, key) for key in OPT_FIELDS}
+        if not _valid_opt_values(inputs.values()):
             raise ValueError("Fill all optimization inputs before optimizing.")
 
         params = {
@@ -185,26 +190,46 @@ async def optimize_async():
         result_dir = getattr(state, "simulationResultDir", None)
         if result_dir:
             params["history-cache"] = str(Path(result_dir) / "jutul_state")
+        await check_inputs()
         timeout_env = os.environ.get("JUTUL_TIMEOUT_S")
         t0 = time.perf_counter()
         out_dir = await asyncio.to_thread(
             execute_julia_optimize,
             state.loadedModelPath,
+            out_dir=agent_chat.calculation_dir(),
             params=params,
             timeout_s=int(timeout_env) if timeout_env else None,
         )
         wall_time = time.perf_counter() - t0
 
-        summary = json.loads((out_dir / "summary.json").read_text())
-        df = pd.read_csv(out_dir / "production.csv")
-        fig = _build_figure(df)
-
+        show_optimization(out_dir, wall_time)
+        agent_chat.remember_result("optimization", run_id=out_dir.name, wall_time=wall_time,
+                                   gain=round(state.opt_improvement, 1),
+                                   inputs=inputs)
     except Exception as err:  # pylint: disable=broad-except
         with state:
             state.opt_errMessage = str(err)
             state.optimizationFailed = True
             state.optimizing = False
         return
+
+
+def reset_optimization():
+    state.optimizationFailed = state.optResultReady = False
+    state.opt_errMessage = state.opt_result_message = state.opt_exportPath = ""
+    state.opt_wellnames = ["Field"]
+    state.opt_wellToShow = "Field"
+    state.opt_dataToShow = None
+    for key in OPT_FIELDS:
+        setattr(state, key, 25 if key == "opt_max_iterations" else None)
+    PLOTS["opt_df"] = None
+    clean_opt_plot()
+
+
+def show_optimization(out_dir, wall_time):
+    summary = json.loads((out_dir / "summary.json").read_text())
+    df = pd.read_csv(out_dir / "production.csv")
+    fig = _build_figure(df)
 
     with state:
         state.opt_base_npv = summary["base_npv"]
@@ -250,6 +275,8 @@ def update_opt_plot(figure_size_opt, **kwargs):
             legend={'x': 1.01,},
             template=state.plotlyTheme,
             )
+    if height < 10 or width < 10:
+        return
     PLOTS['plot_opt'].update_layout(height=height, width=width)
     ctrl.update_opt_plot(PLOTS['plot_opt'])
 
@@ -347,14 +374,14 @@ def render_optimization():
     text_style = ""
 
     with vuetify.VContainer(fluid=True, classes="pa-2"):
-        with vuetify.VRow(classes="pa-0 ma-0 justify-center"):
-            with vuetify.VBtn("Settings"):
+        with vuetify.VRow(classes="pa-0 ma-0 justify-center flex-grow-0 ga-1"):
+            with vuetify.VBtn("Settings", disabled=("optimizing || loading",)):
                 vuetify.VTooltip(
                     text='Input optimization constraints',
                     activator="parent",
                     location="bottom")
                 with vuetify.VMenu(activator="parent", location='bottom', close_on_content_click=False):
-                    with vuetify.VContainer(classes="pa-0 ma-0", style="min-width: 820px"):
+                    with vuetify.VContainer(classes="pa-0 ma-0", style="width: min(820px, 90vw)"):
                         with vuetify.VCard(classes="pa-0 ma-0", variant='flat'):
                             with vuetify.VRow(classes="pa-0 ma-0"):
                                 with vuetify.VCol(classes="pa-0 ma-2", style="min-width: 170px"):
@@ -385,13 +412,13 @@ def render_optimization():
                 "Optimize",
                 color=("(loading | simulating | optimizing | (modelID == 0) | !opt_form_complete) ? '' : '#51b03c'",),
                 click=ctrl.optimize_async,
-                disabled=("loading | loadFailed | simulating | optimizing | (modelID == 0) | !opt_form_complete",),
+                disabled=("loading || editingModel || loadFailed || simulating || optimizing || chat_busy || !!pending_approval || !modelID || !opt_form_complete",),
             ):
                 vuetify.VTooltip(
                         text='Start optimization',
                         activator="parent",
                         location="bottom")
-            with vuetify.VBtn("Report", style="margin-left: 24px"):
+            with vuetify.VBtn("Report", disabled=("!optResultReady",)):
                 vuetify.VTooltip(
                         text='Optimization summary',
                         activator="parent",
@@ -418,36 +445,32 @@ def render_optimization():
                             classes=text_classes,
                             style="white-space: normal; overflow-wrap: anywhere; max-width: 900px")
 
-        with vuetify.VRow(v_if="optimizing", style="width: 100%; height: 70vh; align-items: center"):
-            with vuetify.VCol(classes="pa-1 text-center"):
-                vuetify.VProgressCircular(
-                    color="primary",
-                    indeterminate=True,
-                    size="60",
-                    width="7")
-                with vuetify.VCard(variant="text"):
-                    vuetify.VCardText("Optimizatation in progress, please wait", style=text_style)
-                
-        with vuetify.VRow(v_if="!optimizing & optResultReady  & (!opt_converged | optimizationFailed)",
-            style="width: 100%; height: 70vh; align-items: center"):
-                with vuetify.VCard(v_if="!opt_converged", variant='text'):
-                    vuetify.VIcon('mdi-close-thick', color="error", size='large')
-                    vuetify.VCardText('Optimizer failed to converge', style=text_style)
-                with vuetify.VCard(v_if="optimizationFailed", variant='text'):
-                    vuetify.VIcon('mdi-close-thick', color="error", size='large')
-                    vuetify.VCardText('Failed: ' + '{{opt_errMessage}}', style=text_style)
+        if CHAT_LANG == "ru":
+            hint = "Проверьте параметры в Settings и нажмите Optimize."
+            busy = "Подбор забойных давлений…"
+        else:
+            hint = "Review the settings and press Optimize."
+            busy = "Optimizing bottom-hole pressures…"
+        with html.Div(v_if="optimizing", classes="ma-auto text-center"):
+            vuetify.VProgressCircular(color="primary", indeterminate=True, size="32")
+            html.Div(busy, classes="mt-2")
+        html.Div("{{ opt_errMessage }}", v_else_if="optimizationFailed", classes="text-error pa-3")
+        html.Div(hint, v_else_if="!optResultReady", classes="ma-auto text-center")
+        with html.Div(v_if="optResultReady", classes="text-center pt-3"):
+            html.Strong("NPV   ${{ (opt_base_npv / 1e6).toFixed(2) }}M → ${{ (opt_opt_npv / 1e6).toFixed(2) }}M")
+            html.Span("{{ opt_improvement > 0 ? '+' : '' }}{{ opt_improvement.toFixed(1) }}%", classes="ml-3")
+            html.Div("Optimizer failed to converge", v_if="!opt_converged", classes="text-error")
 
-        with vuetify.VRow(v_if="initScreen | (!optimizing & optResultReady)", style="width: 100%; height: 70vh", classes="pa-0 ma-0"):
+        with vuetify.VRow(v_if="optResultReady", classes="pa-0 ma-0 gv-chart"):
             with vuetify.VCol(classes="pa-0"):
                 with trame.SizeObserver("figure_size_opt"):
                     ctrl.update_opt_plot = plotly.Figure(**CHART_STYLE).update
                     update_opt_plot(state.figure_size_opt)
 
         with vuetify.VRow(
-            classes="pa-0 ma-0 position-fixed bottom-0",
-            style="width: 100%; flex-wrap: nowrap; align-items: center",
+            v_if="optResultReady", classes="pa-0 ma-0 flex-grow-0 align-center",
         ):
-            with vuetify.VCol(classes="pa-1", style="min-width: 0"):
+            with vuetify.VCol(classes="pa-1", style="flex-basis: 145px"):
                 vuetify.VSelect(
                     v_model=("opt_wellToShow",),
                     items=("opt_wellnames",),
@@ -455,7 +478,7 @@ def render_optimization():
                     density="compact",
                     hide_details=True,
                     variant="outlined")
-            with vuetify.VCol(classes="pa-1", style="min-width: 0"):
+            with vuetify.VCol(classes="pa-1", style="flex-basis: 145px"):
                 vuetify.VSelect(
                     v_model=("opt_dataToShow",),
                     items=("opt_dataOptions",),
